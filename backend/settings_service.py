@@ -167,5 +167,20 @@ async def fetch_proxy_models(conn: dict) -> list[str]:
     # Шаблоны («acc2/*») и модели других аккаунтов в выбор не идут: модель
     # выбирают одну, а аккаунт к ней дописывается сам (2.25.0).
     prefixes = [a["prefix"] for a in clean_accounts(conn.get("accounts")) if a["prefix"]]
-    return [m["id"] for m in data.get("data", []) if "id" in m
-            and "*" not in m["id"] and not any(m["id"].startswith(p) for p in prefixes)]
+    ids = [str(m["id"]) for m in data.get("data", []) if isinstance(m, dict) and "id" in m]
+    # Шаблон «acc2/*» прокси раскрывает во ВСЕ модели Vertex, что знает LiteLLM
+    # (сотня чужих: claude-…, glm-…), — прячем их, даже если аккаунт ещё не
+    # добавлен в «Аккаунты Google» (2.31.3).
+    prefixes += [i[:-1] for i in ids if i.endswith("/*")]
+    if not any(i.endswith("/*") for i in ids):
+        # Новые LiteLLM не отдают сам шаблон в /v1/models — смотрим /model/info.
+        try:
+            base = conn["base_url"].rstrip("/").removesuffix("/v1")
+            async with httpx.AsyncClient(timeout=10) as client:
+                info = await client.get(f"{base}/model/info", headers=headers)
+            if info.status_code == 200:
+                prefixes += [str(d.get("model_name"))[:-1] for d in (info.json().get("data") or [])
+                             if isinstance(d, dict) and str(d.get("model_name") or "").endswith("/*")]
+        except Exception:  # noqa: BLE001 — список моделей важнее этой чистки
+            pass
+    return [i for i in ids if "*" not in i and not any(i.startswith(p) for p in prefixes)]

@@ -136,3 +136,40 @@ async def test_fallback_to_same_account_model_is_skipped(monkeypatch):
     # С основного аккаунта запасная «acc2/…» — другой аккаунт: повтор идёт.
     await gm._generate(Job(), [], None, {**conn, "active_account": 0})
     assert calls == ["acc2/gemini-4-carbon"]
+
+
+async def test_model_list_hides_wildcard_account_not_added_yet(monkeypatch):
+    """2.31.3: «acc2/*» раскрывается в сотню моделей Vertex — прячем, даже без аккаунта в списке."""
+    import httpx
+
+    from backend import settings_service
+
+    class FakeResp:
+        def __init__(self, url):
+            self.url, self.status_code = url, 200
+
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            if self.url.endswith("/model/info"):
+                return {"data": [{"model_name": "gemini-4-carbon"}, {"model_name": "acc2/*"}]}
+            return {"data": [{"id": "gemini-4-carbon"}, {"id": "acc2/claude-fable-5-2@default"},
+                             {"id": "acc2/zai-org/glm-5-maas"}, {"id": "nano-banana"}]}
+
+    class FakeClient:
+        def __init__(self, *a, **k):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        async def get(self, url, **k):
+            return FakeResp(url)
+
+    monkeypatch.setattr(httpx, "AsyncClient", FakeClient)
+    conn = {"base_url": "http://p:4000", "api_key": "", "accounts": [{"name": "Основной", "prefix": ""}]}
+    assert await settings_service.fetch_proxy_models(conn) == ["gemini-4-carbon", "nano-banana"]
