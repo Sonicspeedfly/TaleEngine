@@ -46,3 +46,11 @@ def test_add_account_refuses_shared_login_file():
         "model": "vertex_ai/gemini-4-carbon", "vertex_credentials": "/k.json"}}]}
     with pytest.raises(SystemExit, match="уже занят"):
         aa.add(cfg, "acc2/", "proj-b", "/k.json")
+
+
+def test_add_account_own_bucket():
+    new, _ = aa.add(yaml.safe_load(yaml.safe_dump(CFG)), "acc2/", "proj-b", "/k.json", bucket="b-bucket")
+    by = {m["model_name"]: m["litellm_params"] for m in new["model_list"]}
+    assert by["acc2/*"]["gcs_bucket_name"] == "b-bucket"
+    assert by["acc2/gemini-4-carbon-priority"]["gcs_bucket_name"] == "b-bucket"
+    assert "gcs_bucket_name" not in by["gemini-4-carbon"]
