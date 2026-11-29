@@ -62,12 +62,18 @@ DEFAULTS = {
     "bigquery": True,        # читать экспорт биллинга, если он есть
     "bq_table": "",          # project.dataset.table — если автопоиск не нашёл
     "prices": {},            # {модель: {"in", "out", "cache"}} — $ за 1 млн токенов
+    "adc_path": "",          # файл входа Google; пусто — вход сервера (у аккаунта — свой, см. account_adc)
 }
+# Поля, которые у каждого аккаунта Google на прокси свои (2.31.2): проект,
+# кредит, вход. Цены моделей — общие.
+ACCOUNT_FIELDS = ("credit_amount", "credit_since", "credit_expires", "warn_below",
+                  "project_id", "bigquery", "bq_table", "adc_path")
 
 _cache: dict[str, tuple[float, object]] = {}
 _fetched: dict[str, float] = {}   # когда ответ действительно получен (для «проверено в …»)
 _lock = asyncio.Lock()
 _token: dict = {"value": "", "exp": 0.0, "key": ""}
+_tokens: dict[str, dict] = {}     # токены входов аккаунтов (не основного): {путь: {...}}
 
 
 def _now() -> float:
@@ -91,6 +97,7 @@ def clean_settings(raw: dict | None) -> dict:
     for k in ("credit_since", "credit_expires"):
         cfg[k] = cfg[k] if _parse_day(cfg[k]) else ""
     cfg["project_id"] = str(cfg["project_id"] or "").strip()
+    cfg["adc_path"] = str(cfg["adc_path"] or "").strip()
     cfg["bq_table"] = str(cfg["bq_table"] or "").strip().strip("`")
     cfg["bigquery"] = bool(cfg["bigquery"])
     prices = {}
@@ -104,22 +111,35 @@ def clean_settings(raw: dict | None) -> dict:
     return cfg
 
 
-async def load_settings(db) -> dict:
+async def load_settings(db, prefix: str = "") -> dict:
+    """Настройки карточки; prefix — аккаунт Google на прокси («» — основной)."""
     from backend.models import AppSetting
 
     row = await db.get(AppSetting, SETTINGS_KEY)
-    return clean_settings(row.value if row else None)
+    raw = row.value if row and isinstance(row.value, dict) else {}
+    if not prefix:
+        return clean_settings(raw)
+    acc = (raw.get("accounts") or {}).get(prefix) or {}
+    return clean_settings({**{k: v for k, v in acc.items() if k in ACCOUNT_FIELDS},
+                           "prices": raw.get("prices")})
 
 
-async def save_settings(db, values: dict) -> dict:
+async def save_settings(db, values: dict, prefix: str = "") -> dict:
     from backend.models import AppSetting
 
     cfg = clean_settings(values)
     row = await db.get(AppSetting, SETTINGS_KEY)
-    if row is None:
-        db.add(AppSetting(key=SETTINGS_KEY, value=cfg))
+    raw = row.value if row and isinstance(row.value, dict) else {}
+    accounts = dict(raw.get("accounts") or {}) if isinstance(raw.get("accounts"), dict) else {}
+    if prefix:
+        accounts[prefix] = {k: cfg[k] for k in ACCOUNT_FIELDS}
+        value = {**clean_settings(raw), "prices": cfg["prices"], "accounts": accounts}
     else:
-        row.value = cfg
+        value = {**cfg, "accounts": accounts}
+    if row is None:
+        db.add(AppSetting(key=SETTINGS_KEY, value=value))
+    else:
+        row.value = value
     await db.commit()
     # Ключи кэша включают проект и таблицу, так что чужой ответ не всплывёт;
     # а прежние для того же проекта — пусть спросит заново.
@@ -157,8 +177,14 @@ def adc_path() -> str:
     return os.path.join(base, "application_default_credentials.json")
 
 
-def _read_adc() -> dict:
-    path = adc_path()
+def account_adc(prefix: str) -> str:
+    """Вход Google аккаунта по умолчанию: CLOUDSDK_CONFIG=~/.gcloud-acc2 для «acc2/»."""
+    name = re.sub(r"[^A-Za-z0-9_.-]", "", prefix.strip("/")) or "acc"
+    return os.path.join(os.path.expanduser("~"), f".gcloud-{name}", "application_default_credentials.json")
+
+
+def _read_adc(path: str = "") -> dict:
+    path = path or adc_path()
     try:
         with open(path, encoding="utf-8") as fh:
             data = json.load(fh)
@@ -206,13 +232,13 @@ def _configured_path() -> str:
     return os.path.expanduser(p) if p else ""
 
 
-async def _token_from_gcloud() -> str:
+async def _token_from_gcloud(path: str = "") -> str:
     gcloud = _gcloud_bin()
     if not gcloud:
         return ""
     env = dict(os.environ)
-    if _configured_path():
-        env["GOOGLE_APPLICATION_CREDENTIALS"] = _configured_path()
+    if path or _configured_path():
+        env["GOOGLE_APPLICATION_CREDENTIALS"] = path or _configured_path()
     proc = await asyncio.create_subprocess_exec(
         gcloud, "auth", "application-default", "print-access-token",
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, env=env)
@@ -224,7 +250,7 @@ async def _token_from_gcloud() -> str:
     return out.decode().strip() if proc.returncode == 0 else ""
 
 
-async def _token_from_google_auth() -> str:
+async def _token_from_google_auth(path: str = "") -> str:
     try:
         import google.auth
         import google.auth.transport.requests
@@ -232,7 +258,7 @@ async def _token_from_google_auth() -> str:
         return ""
 
     scopes = ["https://www.googleapis.com/auth/cloud-platform"]
-    path = _configured_path()
+    path = path or _configured_path()
 
     def _get():
         if path:
@@ -245,17 +271,20 @@ async def _token_from_google_auth() -> str:
     return await asyncio.to_thread(_get)
 
 
-async def access_token() -> tuple[str, dict]:
+async def access_token(path: str = "") -> tuple[str, dict]:
     """
-    Токен Google и сведения о входе: {type, quota_project, path}.
-    Бросает GoogleError с понятной причиной.
+    Токен Google и сведения о входе: {type, quota_project, path}. path — файл
+    входа аккаунта (пусто — вход сервера). Бросает GoogleError с понятной причиной.
     """
-    adc = _read_adc()
+    adc = _read_adc(path)
     info = {"type": adc.get("type") or "", "quota_project": adc.get("quota_project_id") or "",
-            "path": adc_path()}
+            "path": path or adc_path()}
+    login = (f"CLOUDSDK_CONFIG={os.path.dirname(path)} gcloud auth application-default login "
+             "--no-launch-browser") if path else "gcloud auth application-default login --no-launch-browser"
+    slot = _tokens.setdefault(path, {"value": "", "exp": 0.0, "key": ""}) if path else _token
     key = f"{info['path']}|{adc.get('refresh_token') or adc.get('client_email') or ''}"
-    if _token["value"] and _token["key"] == key and _token["exp"] > _now() + 120:
-        return _token["value"], info
+    if slot["value"] and slot["key"] == key and slot["exp"] > _now() + 120:
+        return slot["value"], info
 
     token, ttl = "", 3000
     if info["type"] == "authorized_user" and adc.get("refresh_token"):
@@ -267,24 +296,24 @@ async def access_token() -> tuple[str, dict]:
             token, ttl = body["access_token"], int(body.get("expires_in") or 3600)
         elif code in (400, 401):
             raise GoogleError("Вход Google устарел или отозван. На сервере выполните "
-                              "`gcloud auth application-default login --no-launch-browser`. "
+                              f"`{login}`. "
                               "Ответ Google: " + _google_message(body))
     if not token:
         try:
-            token = await _token_from_google_auth()
+            token = await _token_from_google_auth(path)
         except Exception as exc:  # noqa: BLE001
             log.debug("google-auth не выдал токен: %s", exc)
     if not token:
-        token = await _token_from_gcloud()
+        token = await _token_from_gcloud(path)
     if not token:
         if not adc:
             raise GoogleError(f"На сервере нет входа Google ({info['path']}). Выполните "
-                              "`gcloud auth application-default login --no-launch-browser` "
-                              "под тем же пользователем, от которого работает TaleEngine, "
-                              "или укажите файл ключа в GOOGLE_APPLICATION_CREDENTIALS.")
+                              f"`{login}` "
+                              "под тем же пользователем, от которого работает TaleEngine"
+                              + ("." if path else ", или укажите файл ключа в GOOGLE_APPLICATION_CREDENTIALS."))
         raise GoogleError(f"Не удалось получить токен Google для входа типа «{info['type'] or '?'}». "
                           "Установите google-auth (pip install google-auth) или gcloud на сервер.")
-    _token.update(value=token, exp=_now() + ttl, key=key)
+    slot.update(value=token, exp=_now() + ttl, key=key)
     return token, info
 
 
@@ -568,8 +597,19 @@ def row_cost(r, p: dict) -> float:
     return cost
 
 
-async def estimate(db, since: date, prices: dict, overrides: dict) -> dict:
-    """Оценка по usage_days с даты since: по дням и по моделям (в долларах)."""
+def _of_account(model: str, prefix: str, others) -> bool:
+    """Модель из расхода — запрос этого аккаунта? Аккаунт виден по префиксу «acc2/…»."""
+    if prefix:
+        return model.startswith(prefix)
+    return not any(p and model.startswith(p) for p in others)
+
+
+async def estimate(db, since: date, prices: dict, overrides: dict,
+                   prefix: str = "", prefixes=()) -> dict:
+    """
+    Оценка по usage_days с даты since: по дням и по моделям (в долларах).
+    prefix — только запросы этого аккаунта; у основного — все без префиксов prefixes.
+    """
     from sqlalchemy import select
 
     from backend.models import UsageDay
@@ -579,6 +619,8 @@ async def estimate(db, since: date, prices: dict, overrides: dict) -> dict:
     by_model: dict[str, dict] = {}
     for r in rows:
         model = r.model or "?"
+        if not _of_account(model, prefix, prefixes):
+            continue
         m = by_model.get(model)
         if m is None:
             price, source = resolve_price(model, prices, overrides)
@@ -639,7 +681,14 @@ async def snapshot(db, connection: dict | None, force: bool = False) -> dict:
 
 
 async def _snapshot(db, connection, force):
-    cfg = await load_settings(db)
+    # Карточка — про АКТИВНЫЙ аккаунт Google на прокси (2.31.2): свой вход,
+    # проект, кредит и расход по запросам с его префиксом.
+    account = active_account(connection)
+    prefix = account["prefix"]
+    prefixes = [str(a.get("prefix") or "").strip() for a in (connection or {}).get("accounts") or []
+                if isinstance(a, dict)]
+    cfg = await load_settings(db, prefix)
+    login = cfg["adc_path"] or ("" if account["main"] else account_adc(prefix))
     today = _today()
     month_start = today.replace(day=1)
     credit_since = _parse_day(cfg["credit_since"])
@@ -652,22 +701,15 @@ async def _snapshot(db, connection, force):
 
     token = ""
     try:
-        token, info = await access_token()
+        token, info = await access_token(login)
         auth = {"ok": True, **info}
     except GoogleError as exc:
         auth = {"ok": False, "error": str(exc)}
     except Exception as exc:  # noqa: BLE001 — сеть до Google
         auth = {"ok": False, "error": f"Не удалось связаться с Google: {type(exc).__name__}: {exc}"[:300]}
-    project = cfg["project_id"] or (settings.VERTEX_PROJECT or "").strip() or auth.get("quota_project") or ""
+    project = (cfg["project_id"] or ((settings.VERTEX_PROJECT or "").strip() if account["main"] else "")
+               or auth.get("quota_project") or "")
     quota = project
-
-    account = active_account(connection)
-    # Карточка видит только проект основного аккаунта (вход Google этого
-    # сервера). Когда запросы идут через другой аккаунт прокси («acc2/…»),
-    # беда с оплатой основного их не ломает — это пояснение, а не тревога.
-    urgent = alerts if account["main"] else notes
-    other = "" if account["main"] else (
-        f" Сейчас запросы идут через аккаунт «{account['name']}» — его оплату эта карточка не видит.")
 
     status = None
     if token and project:
@@ -675,16 +717,10 @@ async def _snapshot(db, connection, force):
                                lambda: fetch_status(token, quota, project))
         if status.get("ok"):
             if status.get("account_open") is False:
-                urgent.append(("Платёжный аккаунт Google Cloud закрыт — запросы к моделям и файлам "
-                               "будут отклоняться. Откройте Billing в консоли.") if account["main"] else
-                              f"Платёжный аккаунт основного проекта {project} закрыт: модели основного "
-                              "аккаунта отвечать не будут." + other)
+                alerts.append("Платёжный аккаунт Google Cloud закрыт — запросы к моделям и файлам "
+                              "будут отклоняться. Откройте Billing в консоли.")
             elif not status.get("billing_enabled"):
-                urgent.append(f"У проекта {project} не включена оплата (нет платёжного аккаунта)." + other)
-        elif not account["main"]:
-            notes.append(f"Карточка показывает основной проект {project}." + other)
-    elif not account["main"]:
-        notes.append("Карточка показывает основной аккаунт." + other)
+                alerts.append(f"У проекта {project} не включена оплата (нет платёжного аккаунта).")
     elif auth.get("ok") and not project:
         auth = {**auth, "error": "Не знаю ID проекта: впишите его в настройках карточки."}
 
@@ -708,7 +744,7 @@ async def _snapshot(db, connection, force):
                            retry_soon=lambda v: not v)
     if not isinstance(prices, dict) or prices.get("error"):
         prices = {}
-    est = await estimate(db, since, prices, cfg["prices"])
+    est = await estimate(db, since, prices, cfg["prices"], prefix, prefixes)
 
     # Валюта счёта; оценка считается в долларах и переводится по курсу экспорта.
     currency = (status or {}).get("currency") or bq.get("currency") or "USD"

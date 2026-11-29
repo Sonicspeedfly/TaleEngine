@@ -5508,8 +5508,10 @@ async def gcp_billing_settings(payload: GcpBillingSettings, user=Depends(current
                                db: AsyncSession = Depends(get_session)):
     if user is not None and user.role != "admin":
         raise HTTPException(403, "Только администратор")
-    await gcp_billing.save_settings(db, payload.model_dump())
-    return await gcp_billing.snapshot(db, await get_connection(db))
+    # Настройки — того аккаунта Google на прокси, что сейчас активен (2.31.2).
+    conn = await get_connection(db)
+    await gcp_billing.save_settings(db, payload.model_dump(), gcp_billing.active_account(conn)["prefix"])
+    return await gcp_billing.snapshot(db, conn)
 
 
 @app.get("/api/health")

@@ -6701,6 +6701,8 @@ createApp({
         this.connection = await this.api("/settings/account", { method: "POST", body: JSON.stringify({ prefix }) });
         const a = (this.connection.accounts || [])[this.activeAccountIndex()] || {};
         this.showToast("☁ Аккаунт: " + (a.name || "Основной") + (a.prefix ? " (" + a.prefix + ")" : ""));
+        // Карточка «Google Cloud» — про активный аккаунт: перечитываем сразу.
+        if (this.gcpVisible) { this.gcpSettingsOpen = false; this.gcp = null; this.loadGcp(true); }
       } catch (e) {
         this.showToast("Не переключилось: " + e.message);
       }
@@ -7635,7 +7637,8 @@ createApp({
       this.gcpForm = {
         credit_amount: s.credit_amount ?? "", credit_since: s.credit_since || "",
         credit_expires: s.credit_expires || "", warn_below: s.warn_below ?? "",
-        project_id: s.project_id || "", bigquery: s.bigquery !== false, bq_table: s.bq_table || "", prices,
+        project_id: s.project_id || "", bigquery: s.bigquery !== false, bq_table: s.bq_table || "",
+        adc_path: s.adc_path || "", prices,
       };
     },
     async saveGcp() {
@@ -7659,7 +7662,7 @@ createApp({
             credit_amount: num(f.credit_amount), credit_since: f.credit_since || "",
             credit_expires: f.credit_expires || "", warn_below: num(f.warn_below),
             project_id: pid, bigquery: !!f.bigquery,
-            bq_table: (f.bq_table || "").trim(), prices,
+            bq_table: (f.bq_table || "").trim(), adc_path: (f.adc_path || "").trim(), prices,
           }),
         });
         this.gcpLoadedAt = Date.now();
@@ -9338,7 +9341,7 @@ createApp({
                чтобы заходить в биллинг, только когда кредит на исходе. -->
           <section v-if="gcpVisible" class="gcp-card" :class="{ alert: gcp && gcp.alerts && gcp.alerts.length }" aria-label="Счёт Google Cloud">
             <div class="row-between">
-              <b>☁️ Google Cloud</b>
+              <b>☁️ Google Cloud<span v-if="gcp && gcp.account && !gcp.account.main" class="muted"> · {{ gcp.account.name }}</span></b>
               <span class="row" style="gap:4px">
                 <button class="btn-icon" @click="loadGcp(true)" :disabled="gcpLoading" :aria-label="gcpLoading ? 'Обновляю данные Google Cloud' : 'Обновить данные Google Cloud'" title="Спросить Google сейчас">{{ gcpLoading ? '…' : '🔄' }}</button>
                 <button class="btn-icon" @click="gcpSettingsOpen = !gcpSettingsOpen" :aria-expanded="gcpSettingsOpen ? 'true' : 'false'" aria-label="Настройки карточки Google Cloud" title="Кредит, порог, проект">⚙</button>
@@ -9354,7 +9357,7 @@ createApp({
                   <span v-if="gcp.status.account_open === false" class="gcp-bad">❌ Платёжный аккаунт закрыт</span>
                   <span v-else-if="!gcp.status.billing_enabled" class="gcp-bad">❌ У проекта выключена оплата</span>
                   <span v-else>✅ Оплата активна</span>
-                  <span class="muted"> · {{ gcp.project }}<span v-if="gcp.status.account_name"> · {{ gcp.status.account_name }}</span><span v-if="gcp.account && !gcp.account.main"> · основной аккаунт, сейчас активен «{{ gcp.account.name }}»</span></span>
+                  <span class="muted"> · {{ gcp.project }}<span v-if="gcp.status.account_name"> · {{ gcp.status.account_name }}</span></span>
                 </template>
                 <span v-else class="gcp-warn">⚠ Состояние оплаты: {{ gcp.status.error }}</span>
               </div>
@@ -9411,6 +9414,9 @@ createApp({
                 <input type="date" v-model="gcpForm.credit_expires"></label>
               <label>Предупредить, когда останется меньше
                 <input type="number" min="0" step="0.01" v-model="gcpForm.warn_below" placeholder="10% от кредита"></label>
+              <label v-if="gcp && gcp.account && !gcp.account.main">Файл входа Google этого аккаунта
+                <input v-model="gcpForm.adc_path" :placeholder="(gcp.auth && gcp.auth.path) || ''" autocomplete="off" spellcheck="false"></label>
+              <p v-if="gcp && gcp.account && !gcp.account.main" class="muted gcp-small">Настройки ниже — только для аккаунта «{{ gcp.account.name }}». У каждого аккаунта свой кредит и проект; переключили аккаунт — карточка показывает его.</p>
               <label>ID проекта Google Cloud
                 <input v-model="gcpForm.project_id" :placeholder="(gcp && gcp.project) || 'из входа Google'" autocomplete="off" spellcheck="false"></label>
               <label class="check"><input type="checkbox" v-model="gcpForm.bigquery"> Точный расход из экспорта BigQuery</label>
