@@ -194,6 +194,8 @@ class GcpBillingSettings(BaseModel):
     project_id: str = Field(default="", max_length=100, pattern=r"^[a-z0-9:.\-]*$")
     bigquery: bool = True
     bq_table: str = Field(default="", max_length=300)
+    # Файл входа Google аккаунта (2.31.2); пусто — по умолчанию.
+    adc_path: str = Field(default="", max_length=500)
     # {модель: {"in": $, "out": $, "cache": $}} — цена за 1 млн токенов
     prices: dict[str, dict[str, Optional[float]]] = Field(default_factory=dict)
 

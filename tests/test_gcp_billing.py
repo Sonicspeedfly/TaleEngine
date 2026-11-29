@@ -369,19 +369,55 @@ def gb_settings():
     return GcpBillingSettings()
 
 
-async def test_closed_main_billing_is_a_note_when_other_account_active(db_ready, monkeypatch):
-    """2.30.4: запросы идут через «acc2/…» — закрытая оплата основного проекта не тревога."""
+async def test_card_follows_active_account(db_ready, monkeypatch, tmp_path):
+    """2.31.2: у каждого аккаунта прокси свой вход, проект, кредит и расход."""
     from backend.database import AsyncSessionLocal
 
-    monkeypatch.setattr(gb, "_request", _google(account_open=False))
-    monkeypatch.setattr(gb, "proxy_prices", _no_proxy_prices(PRICE))
-    conn = {"accounts": [{"name": "Основной", "prefix": ""}, {"name": "Второй", "prefix": "acc2/"}],
-            "active_account": 1}
+    other = tmp_path / "acc2.json"
+    other.write_text(json.dumps({"type": "authorized_user", "client_id": "c2", "client_secret": "s2",
+                                 "refresh_token": "rt2", "quota_project_id": "proj-2"}))
+    today = date.today().isoformat()
+    await _usage(today, "gem", prompt_tokens=1_000_000, cached_tokens=0, completion_tokens=0)       # $1 основной
+    await _usage(today, "acc2/gem", prompt_tokens=3_000_000, cached_tokens=0, completion_tokens=0)  # $3 второй
+    base = _google()
+
+    async def fake(method, url, *, token="", quota="", json_body=None, data=None, timeout=30):
+        if url == gb.TOKEN_URL and data["refresh_token"] == "rt2":
+            return 200, {"access_token": "tok2", "expires_in": 3600}
+        if token == "tok2":
+            if url.endswith("/projects/proj-2/billingInfo"):
+                return 200, {"billingAccountName": "billingAccounts/2", "billingEnabled": True}
+            if url.endswith("billingAccounts/2"):
+                return 200, {"open": False, "displayName": "Сестрин", "currencyCode": "USD"}
+            raise AssertionError(url)
+        return await base(method, url, token=token, quota=quota, json_body=json_body, data=data, timeout=timeout)
+
+    async def prices(connection):
+        return {m: {"price": PRICE, "model": "vertex_ai/gem"} for m in ("gem", "acc2/gem")}
+
+    monkeypatch.setattr(gb, "_request", fake)
+    monkeypatch.setattr(gb, "proxy_prices", prices)
+    conn = {"accounts": [{"name": "Основной", "prefix": ""}, {"name": "Сестра", "prefix": "acc2/"}],
+            "active_account": 0}
+    acc2 = {**conn, "active_account": 1}
     async with AsyncSessionLocal() as db:
-        await gb.save_settings(db, {"bigquery": False})
-        snap = await gb.snapshot(db, conn, force=True)
-        assert snap["account"] == {"name": "Второй", "prefix": "acc2/", "main": False}
-        assert not any("закрыт" in a for a in snap["alerts"])
-        assert any("закрыт" in n and "«Второй»" in n for n in snap["notes"])
-        main = await gb.snapshot(db, {**conn, "active_account": 0}, force=True)
-        assert main["account"]["main"] and any("закрыт" in a for a in main["alerts"])
+        await gb.save_settings(db, {"credit_amount": 280, "credit_since": today, "bigquery": False})
+        await gb.save_settings(db, {"credit_amount": 30, "credit_since": today, "bigquery": False,
+                                    "adc_path": str(other)}, "acc2/")
+        main = await gb.snapshot(db, conn, force=True)
+        sis = await gb.snapshot(db, acc2, force=True)
+        # Основной: свой проект, кредит 280, расход только без префикса.
+        assert main["project"] == PROJECT and main["credit"]["remaining"] == pytest.approx(279)
+        assert main["account"]["main"] and not main["alerts"]
+        # Сестра: свой вход и проект, кредит 30, расход только «acc2/…», тревога про оплату — её.
+        assert sis["project"] == "proj-2" and sis["account"]["name"] == "Сестра"
+        assert sis["credit"]["remaining"] == pytest.approx(27)
+        assert [m["model"] for m in sis["models"]] == ["acc2/gem"]
+        assert any("закрыт" in a for a in sis["alerts"])
+        # Настройки не смешиваются.
+        assert (await gb.load_settings(db))["credit_amount"] == 280
+        assert (await gb.load_settings(db, "acc2/"))["adc_path"] == str(other)
+
+
+def test_account_login_default_path():
+    assert gb.account_adc("acc2/").endswith("/.gcloud-acc2/application_default_credentials.json")
