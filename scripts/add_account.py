@@ -1,7 +1,7 @@
 """
 Подключить ещё один аккаунт Google к LiteLLM-прокси под префиксом (2.31.1).
 
-    python3 scripts/add_account.py /путь/к/config.yaml acc2/ ID-проекта /путь/к/ключу.json
+    python3 scripts/add_account.py /путь/к/config.yaml acc2/ ID-проекта /путь/к/ключу.json [бакет]
 
 Что делает:
   * убирает прежние записи с этим префиксом;
@@ -9,6 +9,9 @@
     «acc2/gemini-4-carbon» уходит в gemini-4-carbon этого аккаунта;
   * для псевдонимов Vertex (имя ≠ id модели: «…-priority», nano-banana,
     эмбеддинги) добавляет копии «acc2/<имя>» — шаблон их не найдёт;
+  * бакет (необязательно) — своё хранилище файлов аккаунта в ЕГО проекте
+    (gcs_bucket_name у каждой записи): общий GCS_BUCKET_NAME прокси лежит в
+    чужом проекте, и второй аккаунт получает 403 storage.objects.create;
   * старый файл — рядом, config.yaml.bak-ГГГГММДД-ЧЧММСС.
 Ключ — JSON сервисного аккаунта или файл входа gcloud
 (CLOUDSDK_CONFIG=/root/.gcloud-acc2 gcloud auth application-default login).
@@ -21,11 +24,14 @@ import sys
 import time
 
 
-def add(cfg: dict, prefix: str, project: str, creds: str, location: str = "global") -> tuple[dict, list[str]]:
+def add(cfg: dict, prefix: str, project: str, creds: str, location: str = "global",
+        bucket: str = "") -> tuple[dict, list[str]]:
     prefix = prefix if prefix.endswith("/") else prefix + "/"
     models = [m for m in (cfg.get("model_list") or [])
               if not str(m.get("model_name") or "").startswith(prefix)]
     acc = {"vertex_project": project, "vertex_credentials": creds}
+    if bucket:
+        acc["gcs_bucket_name"] = bucket
     # Один файл входа на два аккаунта — беда (2.31.4): вход второго аккаунта
     # затирает файл первого, и модели первого получают 403 PERMISSION_DENIED.
     users = [str(m.get("model_name")) for m in models
@@ -54,6 +60,7 @@ def main(argv: list[str]) -> int:
         print(__doc__)
         return 2
     path, prefix, project, creds = argv[1:5]
+    bucket = argv[5] if len(argv) > 5 else ""
     try:
         import yaml
     except ImportError:
@@ -61,7 +68,7 @@ def main(argv: list[str]) -> int:
         return 1
     with open(path, encoding="utf-8") as fh:
         cfg = yaml.safe_load(fh) or {}
-    new, log = add(cfg, prefix, project, creds)
+    new, log = add(cfg, prefix, project, creds, bucket=bucket)
     backup = f"{path}.bak-{time.strftime('%Y%m%d-%H%M%S')}"
     shutil.copy2(path, backup)
     with open(path, "w", encoding="utf-8") as fh:
