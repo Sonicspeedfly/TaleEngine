@@ -26,6 +26,13 @@ def add(cfg: dict, prefix: str, project: str, creds: str, location: str = "globa
     models = [m for m in (cfg.get("model_list") or [])
               if not str(m.get("model_name") or "").startswith(prefix)]
     acc = {"vertex_project": project, "vertex_credentials": creds}
+    # Один файл входа на два аккаунта — беда (2.31.4): вход второго аккаунта
+    # затирает файл первого, и модели первого получают 403 PERMISSION_DENIED.
+    users = [str(m.get("model_name")) for m in models
+             if (m.get("litellm_params") or {}).get("vertex_credentials") == creds]
+    if users or (cfg.get("litellm_settings") or {}).get("vertex_credentials") == creds:
+        raise SystemExit(f"Файл входа {creds} уже занят другими моделями ({', '.join(users[:3]) or 'litellm_settings'}). "
+                         "Возьмите для этого аккаунта отдельный файл, например CLOUDSDK_CONFIG=/root/.gcloud-<имя>.")
     added = [{"model_name": prefix + "*",
               "litellm_params": {"model": "vertex_ai/*", "vertex_location": location, **acc}}]
     log = [f"  {prefix}*: все модели Vertex проекта {project}"]

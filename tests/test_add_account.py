@@ -38,3 +38,11 @@ def test_add_account_main_writes_backup(tmp_path):
     assert aa.main(["x", str(p), "acc2/", "proj-b", "/k.json"]) == 0
     assert list(tmp_path.glob("config.yaml.bak-*"))
     assert any(m["model_name"] == "acc2/*" for m in yaml.safe_load(p.read_text())["model_list"])
+
+
+def test_add_account_refuses_shared_login_file():
+    import pytest
+    cfg = {"model_list": [{"model_name": "gemini-4-carbon", "litellm_params": {
+        "model": "vertex_ai/gemini-4-carbon", "vertex_credentials": "/k.json"}}]}
+    with pytest.raises(SystemExit, match="уже занят"):
+        aa.add(cfg, "acc2/", "proj-b", "/k.json")
