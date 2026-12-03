@@ -7,6 +7,8 @@
 входом основного аккаунта (из litellm_settings): любое имя модели, которого
 нет в конфиге поштучно, уходит в Vertex — gemini-…, gemma-…, imagen-…, veo-….
 Прописанные поштучно модели (с их регионом и заголовками) важнее шаблона.
+Видео Veo живёт не в «global», а в us-central1 и в /v1/models шаблон его не
+раскрывает, — для Veo добавляются отдельные записи (вызов: POST /v1/videos).
 TaleEngine из раскрытого шаблона показывает только модели Google.
 Старый файл — рядом, config.yaml.bak-ГГГГММДД-ЧЧММСС.
 """
@@ -15,6 +17,12 @@ from __future__ import annotations
 import shutil
 import sys
 import time
+
+
+VEO = ("veo-2.0-generate-001", "veo-3.0-generate-001", "veo-3.0-fast-generate-001",
+       "veo-3.1-generate-001", "veo-3.1-fast-generate-001", "veo-3.1-lite-generate-001",
+       "veo-3.1-generate-preview", "veo-3.1-fast-generate-preview")
+VEO_LOCATION = "us-central1"
 
 
 def add_catch_all(cfg: dict, location: str = "global") -> tuple[dict, str]:
@@ -26,7 +34,17 @@ def add_catch_all(cfg: dict, location: str = "global") -> tuple[dict, str]:
     if ls.get("vertex_credentials"):
         entry["litellm_params"]["vertex_credentials"] = ls["vertex_credentials"]
     models = [m for m in (cfg.get("model_list") or []) if m.get("model_name") != "*"]
-    return dict(cfg, model_list=models + [entry]), f"«*» → все модели Vertex проекта {ls['vertex_project']}"
+    have = {m.get("model_name") for m in models}
+    veo = []
+    for name in VEO:
+        if name in have:
+            continue
+        p = {"model": "vertex_ai/" + name, "vertex_project": ls["vertex_project"], "vertex_location": VEO_LOCATION}
+        if ls.get("vertex_credentials"):
+            p["vertex_credentials"] = ls["vertex_credentials"]
+        veo.append({"model_name": name, "litellm_params": p, "model_info": {"mode": "video_generation"}})
+    msg = f"«*» → все модели Vertex проекта {ls['vertex_project']}; видео Veo: {len(veo)} записей ({VEO_LOCATION})"
+    return dict(cfg, model_list=models + veo + [entry]), msg
 
 
 def main(argv: list[str]) -> int:

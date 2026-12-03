@@ -15,7 +15,14 @@ def test_catch_all_uses_main_project_and_goes_last():
                           {"model_name": "*", "litellm_params": {"model": "vertex_ai/*"}}],
            "litellm_settings": {"vertex_project": "main-p", "vertex_credentials": "/m.json"}}
     new, _ = ga.add_catch_all(cfg)
-    assert [m["model_name"] for m in new["model_list"]] == ["gemini-4-carbon", "*"]
+    names = [m["model_name"] for m in new["model_list"]]
+    assert names[0] == "gemini-4-carbon" and names[-1] == "*"
+    veo = [m for m in new["model_list"] if m["model_name"].startswith("veo-")]
+    assert len(veo) == len(ga.VEO) and all(m["litellm_params"]["vertex_location"] == "us-central1" for m in veo)
+    assert veo[0]["litellm_params"]["vertex_credentials"] == "/m.json"
+    # Повторный запуск не плодит записи.
+    again, _ = ga.add_catch_all(new)
+    assert len(again["model_list"]) == len(new["model_list"])
     assert new["model_list"][-1]["litellm_params"] == {
         "model": "vertex_ai/*", "vertex_project": "main-p", "vertex_location": "global", "vertex_credentials": "/m.json"}
 
