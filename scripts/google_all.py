@@ -19,9 +19,9 @@ import sys
 import time
 
 
-VEO = ("veo-2.0-generate-001", "veo-3.0-generate-001", "veo-3.0-fast-generate-001",
-       "veo-3.1-generate-001", "veo-3.1-fast-generate-001", "veo-3.1-lite-generate-001",
-       "veo-3.1-generate-preview", "veo-3.1-fast-generate-preview")
+# Veo, которые Google показывает проекту в Model Garden (publishers/google/models,
+# проверено 03.12.2026). Старые (2.0, 3.0, preview) там уже не числятся.
+VEO = ("veo-3.1-generate-001", "veo-3.1-fast-generate-001", "veo-3.1-lite-generate-001")
 VEO_LOCATION = "us-central1"
 
 
@@ -33,7 +33,10 @@ def add_catch_all(cfg: dict, location: str = "global") -> tuple[dict, str]:
         "model": "vertex_ai/*", "vertex_project": ls["vertex_project"], "vertex_location": location}}
     if ls.get("vertex_credentials"):
         entry["litellm_params"]["vertex_credentials"] = ls["vertex_credentials"]
-    models = [m for m in (cfg.get("model_list") or []) if m.get("model_name") != "*"]
+    # Записи Veo, которые раньше ставил этот скрипт, но которых больше нет в VEO, — убираем.
+    models = [m for m in (cfg.get("model_list") or []) if m.get("model_name") != "*" and not (
+        str(m.get("model_name", "")).startswith("veo-") and m.get("model_name") not in VEO
+        and (m.get("model_info") or {}).get("mode") == "video_generation")]
     have = {m.get("model_name") for m in models}
     veo = []
     for name in VEO:

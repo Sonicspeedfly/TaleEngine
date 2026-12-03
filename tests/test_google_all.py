@@ -72,3 +72,12 @@ async def test_model_list_shows_only_google_from_catch_all(monkeypatch):
                                                       "accounts": [{"name": "Основной", "prefix": ""}]})
     assert got == ["gemini-4-carbon", "my-alias", "gemini-2.5-pro", "gemma-3-27b-it", "imagen-4.0-generate-001",
                    "veo-3.0-generate-001", "text-embedding-005"]
+
+
+def test_stale_veo_entries_removed():
+    cfg = {"model_list": [{"model_name": "veo-2.0-generate-001", "litellm_params": {"model": "vertex_ai/veo-2.0-generate-001"},
+                           "model_info": {"mode": "video_generation"}}],
+           "litellm_settings": {"vertex_project": "main-p"}}
+    new, _ = ga.add_catch_all(cfg)
+    names = [m["model_name"] for m in new["model_list"]]
+    assert "veo-2.0-generate-001" not in names and set(ga.VEO) <= set(names)
