@@ -8,6 +8,7 @@
 ВАЖНО: эти настройки читает и применяет ТОЛЬКО сервер — браузер никогда не ходит
 в LiteLLM напрямую. Вся обработка остаётся на стороне сервера.
 """
+import re
 import httpx
 from sqlalchemy import select
 
@@ -142,6 +143,13 @@ async def set_connection(db, data: dict) -> dict:
     return await get_connection(db)
 
 
+# Семейства моделей Google на Vertex: их и показываем из общего шаблона «*».
+GOOGLE_MODEL_RE = re.compile(
+    r"^(?:vertex_ai/)?(gemini|gemma|medgemma|codegemma|paligemma|shieldgemma|imagen|veo|lyria|chirp|"
+    r"text-embedding|text-multilingual-embedding|multimodalembedding|learnlm|medlm|"
+    r"virtual-try-on|imagegeneration|imagetext|nano-banana)", re.IGNORECASE)
+
+
 def _models_url(base_url: str) -> str:
     """Аккуратно строит URL до OpenAI-совместимого /v1/models у прокси."""
     base = base_url.rstrip("/")
@@ -172,15 +180,28 @@ async def fetch_proxy_models(conn: dict) -> list[str]:
     # (сотня чужих: claude-…, glm-…), — прячем их, даже если аккаунт ещё не
     # добавлен в «Аккаунты Google» (2.31.3).
     prefixes += [i[:-1] for i in ids if i.endswith("/*")]
-    if not any(i.endswith("/*") for i in ids):
-        # Новые LiteLLM не отдают сам шаблон в /v1/models — смотрим /model/info.
-        try:
-            base = conn["base_url"].rstrip("/").removesuffix("/v1")
-            async with httpx.AsyncClient(timeout=10) as client:
-                info = await client.get(f"{base}/model/info", headers=headers)
-            if info.status_code == 200:
-                prefixes += [str(d.get("model_name"))[:-1] for d in (info.json().get("data") or [])
-                             if isinstance(d, dict) and str(d.get("model_name") or "").endswith("/*")]
-        except Exception:  # noqa: BLE001 — список моделей важнее этой чистки
-            pass
-    return [i for i in ids if "*" not in i and not any(i.startswith(p) for p in prefixes)]
+    # Какие имена прописаны в конфиге поштучно — по /model/info. Новые LiteLLM
+    # не отдают сам шаблон в /v1/models, его видно только там.
+    names: set[str] = set()
+    try:
+        base = conn["base_url"].rstrip("/").removesuffix("/v1")
+        async with httpx.AsyncClient(timeout=10) as client:
+            info = await client.get(f"{base}/model/info", headers=headers)
+        if info.status_code == 200:
+            names = {str(d.get("model_name") or "") for d in (info.json().get("data") or [])
+                     if isinstance(d, dict)}
+            prefixes += [n[:-1] for n in names if n.endswith("/*")]
+    except Exception:  # noqa: BLE001 — список моделей важнее этой чистки
+        pass
+    # Общий шаблон «*» → vertex_ai/* (2.31.6): прокси раскрывает его во все
+    # модели Vertex, что знает LiteLLM, вместе с чужими (Claude, GLM, Llama…).
+    # Из раскрытых показываем только модели Google; прописанные поштучно — все.
+    catch_all = "*" in names
+    out = []
+    for i in ids:
+        if "*" in i or any(i.startswith(p) for p in prefixes):
+            continue
+        if catch_all and i not in names and not GOOGLE_MODEL_RE.match(i):
+            continue
+        out.append(i)
+    return out
