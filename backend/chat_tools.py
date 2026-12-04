@@ -68,6 +68,30 @@ IMAGE_TOOL = {
     },
 }
 
+INSPECT_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "media_inspect_segment",
+        "description": (
+            "Пересмотреть или переслушать ФРАГМЕНТ большого видео/аудио из Media Vault этого чата "
+            "(в истории оно отмечено тегом «Media Vault #id»). Вызывай, когда нужно точно разобрать, "
+            "что было в конкретном месте записи: реплика, кадр, звук. Сервер вырежет отрезок и покажет "
+            "его тебе целиком. Отрезок — не длиннее 15 минут; для общего содержания разбирай частями."),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "media_id": {"type": "string", "description": "id из тега Media Vault (16 символов)."},
+                "start_offset": {"type": "string", "description": "Начало: «14:20», «1:02:03» или секунды."},
+                "end_offset": {"type": "string", "description": "Конец: «18:00» или секунды."},
+                "fps": {"type": "number", "description": "Кадров в секунду для видео (по умолчанию 2)."},
+                "detail": {"type": "string", "enum": ["low", "high"],
+                           "description": "low — 480p (быстро, дёшево), high — 720p (мелкие детали, текст)."},
+            },
+            "required": ["media_id", "start_offset", "end_offset"],
+        },
+    },
+}
+
 _CTX: contextvars.ContextVar["ToolContext | None"] = contextvars.ContextVar("te_chat_tools", default=None)
 
 
@@ -89,6 +113,8 @@ class ToolContext:
     session_id: int
     connection: dict
     current_images: list = field(default_factory=list)   # data URI картинок текущей реплики
+    vault_ids: set = field(default_factory=set)          # файлы Media Vault этого чата
+    image_tool: bool = True
     calls: list = field(default_factory=list)            # вызовы последнего раунда
     images: list = field(default_factory=list)           # нарисованное в этом ответе
     cache: dict = field(default_factory=dict)            # повтор хода не платит дважды
@@ -100,7 +126,10 @@ class ToolContext:
         self.images, self.calls, self.ran = [], [], False
 
     def specs(self) -> list[dict]:
-        return [IMAGE_TOOL]
+        out = [IMAGE_TOOL] if self.image_tool else []
+        if self.vault_ids:
+            out.append(INSPECT_TOOL)
+        return out
 
     async def run(self, calls: list[dict], text: str = "") -> list[dict]:
         """Выполнить вызовы: сообщения assistant(tool_calls) + tool + user с картинками."""
@@ -119,6 +148,12 @@ class ToolContext:
         for c in calls:
             res = await self._exec(c)
             out.append({"role": "tool", "tool_call_id": c["id"], "content": json.dumps(res["result"], ensure_ascii=False)})
+            if res.get("segment"):
+                r = res["result"]
+                shown += [{"type": "text", "text": (
+                    f"[Фрагмент Media Vault #{r['media_id']} «{r.get('name')}» {r['start']}–{r['end']} — ниже "
+                    "целиком. Разбери именно его.]")},
+                    {"type": "image_url", "image_url": {"url": res["segment"], "format": res["mime"]}}]
             if res.get("image"):
                 r = res["result"]
                 shown += [{"type": "text", "text": (
@@ -145,7 +180,11 @@ class ToolContext:
                 raise ValueError("аргументы — не объект")
         except Exception as exc:  # noqa: BLE001
             return {"result": {"ok": False, "error": f"Не разобрал аргументы: {exc}"}}
-        if name != "chat_generate_or_edit_image":
+        if name == "media_inspect_segment":
+            res = await self._inspect(args)
+            self.cache[key] = res
+            return res
+        if name != "chat_generate_or_edit_image" or not self.image_tool:
             return {"result": {"ok": False, "error": f"Нет такого инструмента: {name}"}}
         if len(self.images) >= MAX_IMAGES_PER_TURN:
             return {"result": {"ok": False, "error": f"Лимит: не больше {MAX_IMAGES_PER_TURN} картинок за ответ."}}
@@ -179,6 +218,47 @@ class ToolContext:
         return {"result": {"ok": True, "image_id": gid, "model": model, "aspect_ratio": aspect,
                            "size": f"{w}x{h}" if w else "", "references": len(refs)},
                 "image": data, "mime": mime, "entry": entry}
+
+    async def _inspect(self, args: dict) -> dict:
+        import asyncio
+        import os
+
+        from backend import media_vault, models
+        from backend.database import AsyncSessionLocal
+
+        mid = str(args.get("media_id") or "").strip().lstrip("#")
+        try:
+            if mid not in self.vault_ids:
+                raise media_vault.VaultError(f"В этом чате нет файла Media Vault #{mid}")
+            async with AsyncSessionLocal() as db:
+                item = await db.get(models.MediaItem, mid)
+            if item is None or item.session_id != self.session_id or item.status != "stored":
+                raise media_vault.VaultError(f"Файл #{mid} недоступен")
+            start = media_vault.parse_offset(args.get("start_offset"))
+            end = media_vault.parse_offset(args.get("end_offset"))
+            dur = (item.duration_ms or 0) / 1000
+            if dur:
+                end = min(end, dur)
+            if end <= start:
+                raise media_vault.VaultError("Конец фрагмента должен быть позже начала")
+            if end - start > media_vault.MAX_SEGMENT_S:
+                raise media_vault.VaultError("Фрагмент длиннее 15 минут — разбери частями")
+            path, mime = await media_vault.cut_segment(item.path, item.kind, start, end,
+                                                       str(args.get("detail") or "low"), args.get("fps") or 2)
+            try:
+                uri = await media_vault.put_file(path, f"te-vault/seg/{mid}-{int(start)}-{int(end)}"
+                                                       f"{os.path.splitext(path)[1]}", mime, item.name)
+            finally:
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+            asyncio.get_running_loop().create_task(media_vault.delete_later(uri))
+        except Exception as exc:  # noqa: BLE001 — модель узнает причину
+            return {"result": {"ok": False, "error": str(exc)[:400]}}
+        fmt = media_vault.fmt_duration
+        return {"result": {"ok": True, "media_id": mid, "name": item.name, "start": fmt(int(start * 1000)),
+                           "end": fmt(int(end * 1000))}, "segment": uri, "mime": mime}
 
     async def _refs(self, ids) -> list[str]:
         from backend import models

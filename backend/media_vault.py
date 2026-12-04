@@ -177,7 +177,9 @@ def vault_tag(meta: dict) -> str:
     if meta.get("uri"):
         tag += f" | gcs={meta['uri']}"
         return tag + " — файл был показан тебе целиком в том сообщении, где его прислали; содержимое " \
-                     "помни по своему разбору. Не выдумывай того, чего не разобрал]"
+                     "помни по своему разбору. Нужна точность — вызови media_inspect_segment(media_id, " \
+                     "start_offset, end_offset) и пересмотри/переслушай нужный отрезок. Не выдумывай того, " \
+                     "чего не разобрал]"
     return tag + " — этот файл тебе НЕ передавался (копии в хранилище не было): ты его не видел и " \
                  "не слышал. Не описывай его содержимое; если нужно — попроси прислать снова]"
 
@@ -197,8 +199,6 @@ async def _gcs_token() -> tuple[str, str]:
 
 async def upload_to_gcs(media_id: str) -> None:
     """Загрузка файла Vault в бакет основного аккаунта (resumable, кусками)."""
-    import httpx
-
     from backend import models
     from backend.database import AsyncSessionLocal
 
@@ -213,27 +213,8 @@ async def upload_to_gcs(media_id: str) -> None:
         _progress[media_id] = 0.0
         uri, error = "", ""
         try:
-            bucket = primary_bucket()
-            if not bucket:
-                raise VaultError("Не знаю бакет основного аккаунта: проверьте «Файлы для модели» "
-                                 "или задайте MEDIA_GCS_BUCKET в .env.")
-            token, quota = await _gcs_token()
-            obj = f"te-vault/{media_id}{os.path.splitext(path)[1]}"
-            headers = {"Authorization": f"Bearer {token}", "X-Upload-Content-Type": mime,
-                       "X-Upload-Content-Length": str(size), "Content-Type": "application/json"}
-            if quota:
-                headers["x-goog-user-project"] = assert_primary(quota)
-            async with httpx.AsyncClient(timeout=httpx.Timeout(120, read=300)) as client:
-                r = await client.post(
-                    f"https://storage.googleapis.com/upload/storage/v1/b/{quote(bucket)}/o"
-                    f"?uploadType=resumable&name={quote(obj, safe='')}",
-                    headers=headers, content=json.dumps({"name": obj, "contentType": mime,
-                                                         "metadata": {"te_name": name[:200]}}))
-                if r.status_code >= 300 or not r.headers.get("location"):
-                    raise VaultError(f"Google не начал загрузку ({r.status_code}): {r.text[:300]}")
-                session_url = r.headers["location"]
-                await _send_chunks(client, session_url, path, size, mime, media_id)
-            uri = f"gs://{bucket}/{obj}"
+            uri = await put_file(path, f"te-vault/{media_id}{os.path.splitext(path)[1]}", mime, name,
+                                 progress_key=media_id)
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001
@@ -246,6 +227,32 @@ async def upload_to_gcs(media_id: str) -> None:
             if item is not None:
                 item.gcs_uri, item.gcs_status, item.gcs_error = uri, ("ready" if uri else "failed"), error
                 await db.commit()
+
+
+async def put_file(path: str, obj: str, mime: str, name: str = "", progress_key: str = "") -> str:
+    """Файл с диска — в бакет ОСНОВНОГО аккаунта (resumable, кусками). Ответ — gs://…"""
+    import httpx
+
+    bucket = primary_bucket()
+    if not bucket:
+        raise VaultError("Не знаю бакет основного аккаунта: проверьте «Файлы для модели» "
+                         "или задайте MEDIA_GCS_BUCKET в .env.")
+    size = os.path.getsize(path)
+    token, quota = await _gcs_token()
+    headers = {"Authorization": f"Bearer {token}", "X-Upload-Content-Type": mime,
+               "X-Upload-Content-Length": str(size), "Content-Type": "application/json"}
+    if quota:
+        headers["x-goog-user-project"] = assert_primary(quota)
+    async with httpx.AsyncClient(timeout=httpx.Timeout(120, read=300)) as client:
+        r = await client.post(
+            f"https://storage.googleapis.com/upload/storage/v1/b/{quote(bucket)}/o"
+            f"?uploadType=resumable&name={quote(obj, safe='')}",
+            headers=headers, content=json.dumps({"name": obj, "contentType": mime,
+                                                 "metadata": {"te_name": (name or "")[:200]}}))
+        if r.status_code >= 300 or not r.headers.get("location"):
+            raise VaultError(f"Google не начал загрузку ({r.status_code}): {r.text[:300]}")
+        await _send_chunks(client, r.headers["location"], path, size, mime, progress_key or obj)
+    return f"gs://{bucket}/{obj}"
 
 
 async def _send_chunks(client, session_url: str, path: str, size: int, mime: str, media_id: str) -> None:
@@ -485,3 +492,60 @@ async def _delete_gcs(uri: str) -> None:
                                 f"{quote(m.group(2), safe='')}", headers=headers)
     except Exception:  # noqa: BLE001 — не удалилось сейчас — останется в бакете
         log.info("Vault: копию %s удалить не удалось", uri)
+
+
+# ================================ фрагмент (media_inspect_segment) ================================
+
+MAX_SEGMENT_S = 15 * 60
+_TIME_RE = re.compile(r"^(?:(\d+):)?(?:(\d+):)?(\d+(?:[.,]\d+)?)$")
+
+
+def parse_offset(v) -> float:
+    """«14:20», «1:02:03.5», «45», 45.5 → секунды."""
+    if isinstance(v, (int, float)):
+        return max(0.0, float(v))
+    m = _TIME_RE.match(str(v or "").strip())
+    if not m:
+        raise VaultError(f"Не понял время «{v}» (нужно ММ:СС, ЧЧ:ММ:СС или секунды)")
+    a, b, c = m.groups()
+    parts = [x for x in (a, b) if x is not None]
+    sec = float(c.replace(",", "."))
+    if len(parts) == 2:
+        return int(parts[0]) * 3600 + int(parts[1]) * 60 + sec
+    if len(parts) == 1:
+        return int(parts[0]) * 60 + sec
+    return sec
+
+
+async def cut_segment(path: str, kind: str, start: float, end: float, detail: str = "low",
+                      fps: float = 2.0) -> tuple[str, str]:
+    """Вырезать фрагмент ffmpeg'ом во временный файл: видео — сжатый mp4, аудио — mp3."""
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        raise VaultError("На сервере нет ffmpeg — фрагмент не вырезать. Установите: apt-get install -y ffmpeg")
+    out = os.path.join(media_dir(), "tmp", f"seg-{uuid.uuid4().hex[:12]}" + (".mp4" if kind == "video" else ".mp3"))
+    args = [ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-ss", f"{start:.3f}", "-to", f"{end:.3f}", "-i", path]
+    if kind == "video":
+        height = 720 if detail == "high" else 480
+        fps = max(0.5, min(float(fps or 2), 30.0))
+        args += ["-vf", f"scale=-2:{height},fps={fps}", "-c:v", "libx264", "-preset", "veryfast", "-crf", "30",
+                 "-c:a", "aac", "-b:a", "64k", out]
+        mime = "video/mp4"
+    else:
+        args += ["-vn", "-c:a", "libmp3lame", "-b:a", "96k", out]
+        mime = "audio/mpeg"
+    proc = await asyncio.create_subprocess_exec(*args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+    try:
+        _, err = await asyncio.wait_for(proc.communicate(), 600)
+    except asyncio.TimeoutError:
+        proc.kill()
+        raise VaultError("ffmpeg резал фрагмент дольше 10 минут — возьмите отрезок короче")
+    if proc.returncode != 0 or not os.path.exists(out):
+        raise VaultError("ffmpeg не вырезал фрагмент: " + err.decode(errors="replace")[-300:])
+    return out, mime
+
+
+async def delete_later(uri: str, delay: float = 3600) -> None:
+    """Временную копию фрагмента — из бакета через час (модель её уже посмотрела)."""
+    await asyncio.sleep(delay)
+    await _delete_gcs(uri)
