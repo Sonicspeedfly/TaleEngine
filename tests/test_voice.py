@@ -108,3 +108,44 @@ async def test_delete_first_key_keeps_right_secrets_and_active():
                                              {"name": "C", "key": "", "index": 1}], "active": 2})
         assert voice.active_key(cfg) == "sk_C3333"
         await voice.save(db, {"keys": []})
+
+
+@pytest.mark.asyncio
+async def test_eleven_v4_default_and_tags(tc, monkeypatch):  # noqa: F811
+    """Eleven v4 — по умолчанию; теги (и звуковые) уходят как есть, подсказка — про v4."""
+    from backend.database import AsyncSessionLocal, init_db
+
+    await init_db()
+    async with AsyncSessionLocal() as db:
+        cfg = await voice.save(db, {"keys": [{"name": "A", "key": "sk_v4"}], "model": "неизвестная"})
+        assert cfg["model"] == "eleven_v4" and "eleven_v4_turbo" in voice.public(cfg)["models"]
+        await voice.save(db, {"keys": []})
+    seen = {}
+
+    class Client:
+        def __init__(self, *a, **k):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        async def post(self, url, json=None, headers=None):
+            seen.update(body=json)
+            return _Resp(200, content=b"ID3")
+
+    async def no_probe(path):
+        return 900
+    monkeypatch.setattr(httpx, "AsyncClient", Client)
+    monkeypatch.setattr(media_vault, "probe_duration_ms", no_probe)
+    for model in ("eleven_v4", "eleven_v4_turbo"):
+        tc.voice = {"keys": [{"name": "A", "key": "sk_v4"}], "active": 0, "model": model,
+                    "voices": [{"name": "Сия", "voice_id": "s3TPKV1kjDlVtZbl4Ksh", "description": "британка"}]}
+        desc = next(t for t in tc.specs() if t["function"]["name"] == "tts_speak")["function"]["description"]
+        assert "Eleven v4" in desc and "[door slams]" in desc
+        res = await studio.run(tc, "tts_speak", {"text": "[whispered in a British accent] Бетховен. [door slams]",
+                                                 "voice": "Сия"})
+        assert res["result"]["ok"] and seen["body"]["model_id"] == model
+        assert seen["body"]["text"].startswith("[whispered in a British accent]") and "[door slams]" in seen["body"]["text"]

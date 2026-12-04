@@ -7,7 +7,7 @@
 отдаётся (только «…ab12»).
 
 Голоса: список «кто — voice_id — описание» (персонажи, рассказчик). Модель
-студии знает этот список и аудио-теги ElevenLabs v3 ([whispers], [laughs],
+студии знает этот список и аудио-теги ElevenLabs v4/v3 ([whispers], [laughs],
 [sighs], [excited]…), размечает ими реплики и озвучивает инструментом
 tts_speak. Готовая реплика — mp3 в Media Vault чата, в ответе и в монтаже.
 """
@@ -22,8 +22,21 @@ log = logging.getLogger("taleengine.voice")
 
 SETTINGS_KEY = "studio_voice"
 API = "https://api.elevenlabs.io/v1"
-MODELS = ("eleven_v3", "eleven_multilingual_v2", "eleven_flash_v2_5")
-DEFAULT = {"keys": [], "active": 0, "voices": [], "model": "eleven_v3"}
+# Eleven v4 (сентябрь 2026) — новая архитектура: точнее следует тегам, держит
+# голос персонажа, звуковые эффекты прямо в тексте; turbo — то же с ~100 мс.
+MODELS = ("eleven_v4", "eleven_v4_turbo", "eleven_v3", "eleven_multilingual_v2", "eleven_flash_v2_5")
+TAG_MODELS = {"eleven_v4", "eleven_v4_turbo", "eleven_v3"}   # понимают аудио-теги
+DEFAULT_MODEL = "eleven_v4"
+DEFAULT = {"keys": [], "active": 0, "voices": [], "model": DEFAULT_MODEL}
+
+TAGS_HELP_V4 = (
+    "Аудио-теги Eleven v4 — в квадратных скобках прямо в тексте перед фразой, по-английски (текст — на языке "
+    "реплики). Подача и эмоции: [whispers] [shouts] [laughs] [sighs] [exhales] [sarcastic] [curious] [excited] "
+    "[crying] [nervous laugh] [mischievously] [warm] [uncertain]; можно свободной режиссурой: "
+    "[said angrily in a French accent], [low, gravelly voice], [building]. Звуковые эффекты тоже тегами: "
+    "[door slams] [light rain] [phone buzzing] [applause] [gunshot]. Паузы — [pause], [long pause], многоточие. "
+    "Тег голоса пиши так, чтобы его не приняли за звук (\"[low, gravelly voice]\", а не \"[gravel]\"). "
+    "SSML не работает. Не перегружай: 1–3 тега на фразу.")
 
 TAGS_HELP = (
     "Аудио-теги ElevenLabs v3 ставь в квадратных скобках прямо в тексте перед фразой: эмоции и подача — "
@@ -42,7 +55,7 @@ async def load(db) -> dict:
     out["keys"] = [k for k in out["keys"] if isinstance(k, dict) and k.get("key")]
     out["voices"] = [v for v in out["voices"] if isinstance(v, dict) and v.get("voice_id")]
     if out["model"] not in MODELS:
-        out["model"] = "eleven_v3"
+        out["model"] = DEFAULT_MODEL
     return out
 
 
@@ -80,7 +93,7 @@ async def save(db, data: dict) -> dict:
             voices.append({"name": str(v.get("name") or "")[:80], "voice_id": str(v["voice_id"]).strip()[:80],
                            "description": str(v.get("description") or "")[:400]})
     cfg = {"keys": keys, "active": active if 0 <= active < len(keys) else 0, "voices": voices[:50],
-           "model": data.get("model") if data.get("model") in MODELS else "eleven_v3"}
+           "model": data.get("model") if data.get("model") in MODELS else DEFAULT_MODEL}
     row = await db.get(AppSetting, SETTINGS_KEY)
     if row is None:
         db.add(AppSetting(key=SETTINGS_KEY, value=cfg))
@@ -113,17 +126,17 @@ async def list_remote(cfg: dict) -> list[dict]:
             for v in r.json().get("voices") or []]
 
 
-def tool_spec(voices: list[dict], model: str = "eleven_v3") -> dict:
+def tool_spec(voices: list[dict], model: str = DEFAULT_MODEL) -> dict:
     roster = "; ".join(f"«{v.get('name') or v['voice_id']}» — {v.get('description') or 'без описания'}"
                        for v in voices[:30]) or "голоса не настроены — передай voice_id"
     return {"type": "function", "function": {
         "name": "tts_speak",
         "description": ("Озвучить реплику голосом ElevenLabs (лучшая выразительность). Голоса: " + roster + ". "
-                        + (TAGS_HELP if model == "eleven_v3" else
+                        + (TAGS_HELP_V4 if model.startswith("eleven_v4") else TAGS_HELP if model in TAG_MODELS else
                            f"Модель {model} аудио-тегов не понимает — эмоцию передавай словами и пунктуацией.")
                         + " Результат — mp3 в Vault для монтажа (media_id) и в ответе."),
         "parameters": {"type": "object", "properties": {
-            "text": {"type": "string", "description": "Текст реплики с аудио-тегами v3."},
+            "text": {"type": "string", "description": "Текст реплики с аудио-тегами."},
             "voice": {"type": "string", "description": "Имя голоса из списка или voice_id."},
             "name": {"type": "string", "description": "Имя файла (например, «Джеми — реплика 3»)."},
             "stability": {"type": "number", "description": "0 — живее и разнообразнее, 1 — ровнее (по умолчанию 0.5)."}},
@@ -147,8 +160,8 @@ async def speak(tc, args: dict, cfg: dict) -> dict:
     text = str(args.get("text") or "").strip()[:5000]
     if not text:
         raise media_vault.VaultError("Пустой текст")
-    model = cfg.get("model") or "eleven_v3"
-    if model != "eleven_v3":   # теги v3 старые модели прочитали бы вслух
+    model = cfg.get("model") or DEFAULT_MODEL
+    if model not in TAG_MODELS:   # теги старые модели прочитали бы вслух
         text = re.sub(r"\[[a-z][a-z ]{1,30}\]\s*", "", text).strip() or text
     body = {"text": text, "model_id": model}
     if args.get("stability") is not None:
