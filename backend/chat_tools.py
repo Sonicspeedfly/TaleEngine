@@ -115,6 +115,11 @@ class ToolContext:
     current_images: list = field(default_factory=list)   # data URI картинок текущей реплики
     vault_ids: set = field(default_factory=set)          # файлы Media Vault этого чата
     image_tool: bool = True
+    studio: bool = False                                 # Veo Studio (2.36.0)
+    media: list = field(default_factory=list)            # файлы Vault, созданные в ответе (ролики, монтаж)
+    veo_seconds: int = 0                                 # снято Veo в этом ответе
+    veo_budget: int | None = None
+    voice: dict | None = None                            # ElevenLabs (2.37.0): ключи и голоса, только на сервере
     calls: list = field(default_factory=list)            # вызовы последнего раунда
     images: list = field(default_factory=list)           # нарисованное в этом ответе
     cache: dict = field(default_factory=dict)            # повтор хода не платит дважды
@@ -123,12 +128,16 @@ class ToolContext:
     def new_attempt(self) -> None:
         """Ход начинается заново (запасная модель, повтор): картинки прошлой попытки
         в ответ не идут, но готовую с теми же аргументами возьмём из cache бесплатно."""
-        self.images, self.calls, self.ran = [], [], False
+        self.images, self.calls, self.ran, self.media = [], [], False, []
 
     def specs(self) -> list[dict]:
         out = [IMAGE_TOOL] if self.image_tool else []
         if self.vault_ids:
             out.append(INSPECT_TOOL)
+        if self.studio:
+            from backend import studio
+
+            out += studio.specs(self)
         return out
 
     async def run(self, calls: list[dict], text: str = "") -> list[dict]:
@@ -150,9 +159,9 @@ class ToolContext:
             out.append({"role": "tool", "tool_call_id": c["id"], "content": json.dumps(res["result"], ensure_ascii=False)})
             if res.get("segment"):
                 r = res["result"]
-                shown += [{"type": "text", "text": (
-                    f"[Фрагмент Media Vault #{r['media_id']} «{r.get('name')}» {r['start']}–{r['end']} — ниже "
-                    "целиком. Разбери именно его.]")},
+                label = res.get("label") or (f"Фрагмент Media Vault #{r['media_id']} «{r.get('name')}» "
+                                             f"{r['start']}–{r['end']}")
+                shown += [{"type": "text", "text": f"[{label} — ниже целиком. Посмотри/послушай именно его.]"},
                     {"type": "image_url", "image_url": {"url": res["segment"], "format": res["mime"]}}]
             if res.get("image"):
                 r = res["result"]
@@ -173,6 +182,9 @@ class ToolContext:
             entry = res.get("entry")
             if entry is not None and not any(e is entry for e in self.images):
                 self.images.append(entry)
+            mid = (res.get("result") or {}).get("media_id")
+            if mid and name != "media_inspect_segment" and mid not in self.media:
+                self.media.append(mid)   # ролик из кэша после повтора хода — тоже в ответ
             return res
         try:
             args = json.loads(call.get("arguments") or "{}")
@@ -183,6 +195,15 @@ class ToolContext:
         if name == "media_inspect_segment":
             res = await self._inspect(args)
             self.cache[key] = res
+            return res
+        from backend import studio
+
+        if name in studio.names():
+            if not self.studio:
+                return {"result": {"ok": False, "error": "Режим Veo Studio выключен — попроси пользователя включить «🎬 Studio»."}}
+            res = await studio.run(self, name, args)
+            if res["result"].get("ok") and res["result"].get("media_id") and name != "media_list_vault":
+                self.cache[key] = res
             return res
         if name != "chat_generate_or_edit_image" or not self.image_tool:
             return {"result": {"ok": False, "error": f"Нет такого инструмента: {name}"}}

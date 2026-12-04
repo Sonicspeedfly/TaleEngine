@@ -1,0 +1,171 @@
+"""
+Озвучка ElevenLabs для Veo Studio (2.37.0).
+
+Ключи API — во вкладке «Подключение» (не в .env, без перезапуска): можно
+держать несколько и переключать активный, когда на одном кончились
+символы. Ключ уходит только на api.elevenlabs.io и обратно в браузер не
+отдаётся (только «…ab12»).
+
+Голоса: список «кто — voice_id — описание» (персонажи, рассказчик). Модель
+студии знает этот список и аудио-теги ElevenLabs v3 ([whispers], [laughs],
+[sighs], [excited]…), размечает ими реплики и озвучивает инструментом
+tts_speak. Готовая реплика — mp3 в Media Vault чата, в ответе и в монтаже.
+"""
+from __future__ import annotations
+
+import logging
+import os
+import re
+import uuid
+
+log = logging.getLogger("taleengine.voice")
+
+SETTINGS_KEY = "studio_voice"
+API = "https://api.elevenlabs.io/v1"
+MODELS = ("eleven_v3", "eleven_multilingual_v2", "eleven_flash_v2_5")
+DEFAULT = {"keys": [], "active": 0, "voices": [], "model": "eleven_v3"}
+
+TAGS_HELP = (
+    "Аудио-теги ElevenLabs v3 ставь в квадратных скобках прямо в тексте перед фразой: эмоции и подача — "
+    "[whispers] [laughs] [chuckles] [sighs] [exhales] [sarcastic] [curious] [excited] [crying] [angry] "
+    "[shouts] [nervous] [tired] [mischievously]; звуки — [clears throat] [gasps] [snorts]; темп — "
+    "многоточие «…» и тире для пауз, [pause]. Теги — по-английски, текст — на языке реплики. Не перегружай: "
+    "1–3 тега на фразу.")
+
+
+async def load(db) -> dict:
+    from backend.models import AppSetting
+
+    row = await db.get(AppSetting, SETTINGS_KEY)
+    raw = row.value if row and isinstance(row.value, dict) else {}
+    out = {**DEFAULT, **{k: raw[k] for k in DEFAULT if k in raw}}
+    out["keys"] = [k for k in out["keys"] if isinstance(k, dict) and k.get("key")]
+    out["voices"] = [v for v in out["voices"] if isinstance(v, dict) and v.get("voice_id")]
+    if out["model"] not in MODELS:
+        out["model"] = "eleven_v3"
+    return out
+
+
+def public(cfg: dict) -> dict:
+    """Для браузера: ключи — только имя и последние 4 символа."""
+    return {"keys": [{"name": k.get("name") or f"Ключ {i + 1}", "hint": "…" + str(k["key"])[-4:]}
+                     for i, k in enumerate(cfg["keys"])],
+            "active": cfg["active"], "voices": cfg["voices"], "model": cfg["model"], "models": list(MODELS)}
+
+
+async def save(db, data: dict) -> dict:
+    """Ключ пустой — оставить прежний на этом месте (браузер старых ключей не знает)."""
+    from backend.models import AppSetting
+
+    old = await load(db)
+    try:
+        want_active = int(data.get("active") or 0)
+    except (TypeError, ValueError):
+        want_active = 0
+    keys, active = [], 0
+    for i, k in enumerate(data.get("keys") or []):
+        if not isinstance(k, dict):
+            continue
+        key = str(k.get("key") or "").strip()
+        # index — место ключа на сервере, каким его отдали браузеру (не позиция строки сейчас)
+        if not key and isinstance(k.get("index"), int) and 0 <= k["index"] < len(old["keys"]):
+            key = old["keys"][k["index"]]["key"]
+        if key:
+            if i == want_active:   # активный — по строке браузера, до выпадения пустых строк
+                active = len(keys)
+            keys.append({"name": str(k.get("name") or f"Ключ {len(keys) + 1}")[:60], "key": key[:200]})
+    voices = []
+    for v in data.get("voices") or []:
+        if isinstance(v, dict) and str(v.get("voice_id") or "").strip():
+            voices.append({"name": str(v.get("name") or "")[:80], "voice_id": str(v["voice_id"]).strip()[:80],
+                           "description": str(v.get("description") or "")[:400]})
+    cfg = {"keys": keys, "active": active if 0 <= active < len(keys) else 0, "voices": voices[:50],
+           "model": data.get("model") if data.get("model") in MODELS else "eleven_v3"}
+    row = await db.get(AppSetting, SETTINGS_KEY)
+    if row is None:
+        db.add(AppSetting(key=SETTINGS_KEY, value=cfg))
+    else:
+        row.value = cfg
+    await db.commit()
+    return cfg
+
+
+def active_key(cfg: dict) -> str:
+    keys = cfg.get("keys") or []
+    if not keys:
+        return ""
+    i = cfg.get("active") or 0
+    return keys[i if 0 <= i < len(keys) else 0]["key"]
+
+
+async def list_remote(cfg: dict) -> list[dict]:
+    import httpx
+
+    key = active_key(cfg)
+    if not key:
+        raise ValueError("Нет ключа ElevenLabs — добавьте во вкладке «Подключение»")
+    async with httpx.AsyncClient(timeout=30) as client:
+        r = await client.get(API + "/voices", headers={"xi-api-key": key})
+    if r.status_code >= 300:
+        raise ValueError(f"ElevenLabs ({r.status_code}): {r.text[:200]}")
+    return [{"voice_id": v.get("voice_id"), "name": v.get("name"),
+             "description": ", ".join(f"{k}: {val}" for k, val in (v.get("labels") or {}).items())[:200]}
+            for v in r.json().get("voices") or []]
+
+
+def tool_spec(voices: list[dict], model: str = "eleven_v3") -> dict:
+    roster = "; ".join(f"«{v.get('name') or v['voice_id']}» — {v.get('description') or 'без описания'}"
+                       for v in voices[:30]) or "голоса не настроены — передай voice_id"
+    return {"type": "function", "function": {
+        "name": "tts_speak",
+        "description": ("Озвучить реплику голосом ElevenLabs (лучшая выразительность). Голоса: " + roster + ". "
+                        + (TAGS_HELP if model == "eleven_v3" else
+                           f"Модель {model} аудио-тегов не понимает — эмоцию передавай словами и пунктуацией.")
+                        + " Результат — mp3 в Vault для монтажа (media_id) и в ответе."),
+        "parameters": {"type": "object", "properties": {
+            "text": {"type": "string", "description": "Текст реплики с аудио-тегами v3."},
+            "voice": {"type": "string", "description": "Имя голоса из списка или voice_id."},
+            "name": {"type": "string", "description": "Имя файла (например, «Джеми — реплика 3»)."},
+            "stability": {"type": "number", "description": "0 — живее и разнообразнее, 1 — ровнее (по умолчанию 0.5)."}},
+            "required": ["text", "voice"]}}}
+
+
+async def speak(tc, args: dict, cfg: dict) -> dict:
+    """Реплика → mp3 в Vault чата (через studio.save_output)."""
+    import httpx
+
+    from backend import media_vault, studio
+
+    key = active_key(cfg)
+    if not key:
+        raise media_vault.VaultError("Нет ключа ElevenLabs — пользователь добавит его во вкладке «Подключение».")
+    want = str(args.get("voice") or "").strip()
+    voice = next((v for v in cfg["voices"] if v.get("name") and v["name"].lower() == want.lower()), None)
+    voice_id = voice["voice_id"] if voice else want
+    if not re.fullmatch(r"[A-Za-z0-9]{8,64}", voice_id or ""):
+        raise media_vault.VaultError(f"Нет голоса «{want}» — выбери из списка или передай voice_id")
+    text = str(args.get("text") or "").strip()[:5000]
+    if not text:
+        raise media_vault.VaultError("Пустой текст")
+    model = cfg.get("model") or "eleven_v3"
+    if model != "eleven_v3":   # теги v3 старые модели прочитали бы вслух
+        text = re.sub(r"\[[a-z][a-z ]{1,30}\]\s*", "", text).strip() or text
+    body = {"text": text, "model_id": model}
+    if args.get("stability") is not None:
+        try:
+            body["voice_settings"] = {"stability": max(0.0, min(1.0, float(args["stability"])))}
+        except (TypeError, ValueError):
+            pass
+    async with httpx.AsyncClient(timeout=180) as client:
+        r = await client.post(f"{API}/text-to-speech/{voice_id}?output_format=mp3_44100_128", json=body,
+                              headers={"xi-api-key": key, "accept": "audio/mpeg"})
+    if r.status_code >= 300:
+        raise media_vault.VaultError(f"ElevenLabs ({r.status_code}): {r.text[:300]}")
+    tmp = os.path.join(media_vault.media_dir(), "tmp", f"tts-{uuid.uuid4().hex[:10]}.mp3")
+    with open(tmp, "wb") as fh:
+        fh.write(r.content)
+    name = studio._safe(args.get("name") or (voice.get("name") if voice else "Озвучка"), ".mp3")
+    out = await studio.save_output(tc, tmp, name, "audio", "audio/mpeg")
+    return {"result": {"ok": True, "voice": voice.get("name") if voice else voice_id, "model": body["model_id"],
+                       **{k: v for k, v in out.items() if k != "uri"}},
+            "segment": out["uri"], "mime": "audio/mpeg", "label": f"Озвучка «{name}» #{out['media_id']}"}

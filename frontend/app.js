@@ -209,6 +209,8 @@ createApp({
         send_avatars: false,
         web_access: false,
         image_tool: true,       // 2.34.0: модель сама рисует/правит картинки по ходу чата
+        studio: false,          // 2.36.0: Veo Studio — ролики Veo, музыка Lyria, монтаж ffmpeg
+        studio_veo_seconds: 24, // бюджет секунд Veo на один ответ
         assistant_mode: false,  // весь чат без отыгрыша (разовый аналог — ((…)) или /ooc)
         reasoning_effort: "",   // "" авто | disable | low | medium | high
         file_reasoning: true,   // авто-включать рассуждения при файлах
@@ -434,6 +436,8 @@ createApp({
       // поэтому скорость считается по приросту символов и честно подписана оценкой.
       ctxStats: null,          // отчёт инспектора: веса блоков, обрезка, память
       liveUsage: null,         // 2.33.0: живые окна лимитов (60 с / 5 ч) по моделям
+      voiceCfg: null,          // 2.37.0: озвучка ElevenLabs (ключи — только «…ab12»)
+      remoteVoices: [],
       ctxBusy: false,
       inspectorOpen: false,
       genStartAt: 0,           // момент отправки
@@ -6866,6 +6870,37 @@ createApp({
       this.connStatus = "Сохранено";
       this.connOk = true;
     },
+    // ---------- Озвучка ElevenLabs (2.37.0) ----------
+    async loadVoiceCfg(quiet = false) {
+      try { this.voiceCfg = this._voiceSlots(await this.api("/admin/studio/voice")); }
+      catch (e) { if (!quiet) this.showToast("Озвучка: " + e.message); }
+    },
+    // slot — место ключа на сервере: после удаления строк позиции сдвигаются,
+    // а сохранённый ключ надо узнать именно по месту, откуда он пришёл.
+    _voiceSlots(cfg) {
+      (cfg.keys || []).forEach((k, i) => { k.slot = i; });
+      return cfg;
+    },
+    removeVoiceKey(i) {
+      const c = this.voiceCfg;
+      c.keys.splice(i, 1);
+      if (i < c.active) c.active -= 1;
+      else if (i === c.active) c.active = 0;
+      if (c.active >= c.keys.length) c.active = 0;
+    },
+    async saveVoiceCfg() {
+      const c = this.voiceCfg;
+      const keys = c.keys.map((k) => ({ name: k.name, key: (k.key || "").trim(), index: k.hint ? k.slot : null }));
+      try {
+        this.voiceCfg = this._voiceSlots(await this.api("/admin/studio/voice", { method: "PUT", body: JSON.stringify({
+          keys, active: c.active, voices: c.voices, model: c.model }) }));
+        this.showToast("Озвучка сохранена");
+      } catch (e) { this.showToast("Не сохранилось: " + e.message); }
+    },
+    async loadRemoteVoices() {
+      try { this.remoteVoices = (await this.api("/admin/studio/voice/list", { method: "POST" })).voices || []; }
+      catch (e) { this.showToast("Голоса не загрузились: " + e.message); }
+    },
     // ---------- Аккаунты Google (2.25.0) ----------
     activeAccountIndex() {
       const n = (this.connection.accounts || []).length;
@@ -8366,6 +8401,7 @@ createApp({
         this.openMemory("state");
         return;
       }
+      if (tab === "connection" && !this.voiceCfg) this.loadVoiceCfg(true);
       if (tab === "memory") {
         this.loadMemStatus();
         this.loadCtxStats();
@@ -9330,6 +9366,11 @@ createApp({
                   :aria-label="recording ? 'Остановить запись' : (recSystem && canRecSystem() ? 'Записать голос и звук компьютера' : 'Записать голос')">{{ recording ? (recWithSystem ? '⏺ стоп · 🔊' : '⏺ стоп') : '🎤' }}</button>
           <!-- 2.31.0: писать вместе с микрофоном звук компьютера (собеседник в
                Discord, видео). Переключатель запоминается в этом браузере. -->
+          <!-- Veo Studio (2.36.0): модель-режиссёр — снимает Veo, пишет музыку, монтирует. -->
+          <button class="btn-icon studio-btn" :class="params.studio ? 'on' : ''" @click="params.studio = !params.studio"
+                  :aria-pressed="params.studio ? 'true' : 'false'"
+                  :title="params.studio ? 'Veo Studio включён: модель снимает ролики Veo (до ' + (params.studio_veo_seconds || 0) + ' с за ответ), пишет музыку Lyria и монтирует. Нажмите, чтобы выключить' : 'Veo Studio: ролики Veo, музыка, разметка речи и монтаж ffmpeg прямо в чате'"
+                  aria-label="Veo Studio: ролики, музыка и монтаж">🎬<span v-if="params.studio" class="studio-on">Studio</span></button>
           <button v-if="canRecSystem() && !recording" class="btn-icon rec-sys" :class="recSystem ? 'on' : ''"
                   @click="toggleRecSystem" :aria-pressed="recSystem ? 'true' : 'false'"
                   :title="recSystem ? 'Звук компьютера в записи: включён (нажмите, чтобы выключить)' : 'Добавлять в запись звук компьютера (Discord, видео) — выключено'"
@@ -9801,6 +9842,11 @@ createApp({
           <label class="check"><input type="checkbox" v-model="params.send_avatars" /> Показывать нейросети аватары (внешность персонажа и ролевика)</label>
           <label class="check"><input type="checkbox" v-model="params.web_access" /> 🌐 Доступ в интернет (веб-поиск на каждый запрос)</label>
           <label class="check"><input type="checkbox" v-model="params.image_tool" /> 🎨 Картинки по ходу разговора (модель сама рисует и правит)</label>
+          <label class="check"><input type="checkbox" v-model="params.studio" /> 🎬 Veo Studio (ролики Veo, музыка Lyria, монтаж ffmpeg)</label>
+          <label v-if="params.studio">Бюджет Veo на один ответ, секунд <span class="range-val">{{ params.studio_veo_seconds }}</span>
+            <input type="number" min="0" max="600" step="4" v-model.number="params.studio_veo_seconds"
+              @change="params.studio_veo_seconds = Math.min(600, Math.max(0, Math.round(+params.studio_veo_seconds || 0)))" /></label>
+          <p v-if="params.studio" class="muted" style="margin:2px 0 10px">В режиме студии модель видит все файлы Media Vault чата (записи OBS, диктофон, ролики), снимает планы Veo 3.1 (текст или картинка → видео), пишет музыку Lyria, размечает речь и паузы до миллисекунды и монтирует ffmpeg: точные отрезки, дорожки звука, приглушение музыки под голос, фильтр «CRT». Мастер 1080p — в ответе (скачать), копия 480p — модели на проверку. Всё — только основным аккаунтом. Veo дорогой: модель согласует план, а больше бюджета за ответ не снимет.</p>
           <p class="muted" style="margin:2px 0 10px">Попросите «нарисуй…», «поправь картинку: убери шипы», «тот же персонаж, но ночью» — модель сама составит промпт из разговора, нарисует моделью картинок основного аккаунта (соотношение сторон и размер — какие попросите), увидит результат и прокомментирует. Картинка остаётся в ответе. Генерация платная; с веб-поиском одновременно не работает.</p>
           <label class="check"><input type="checkbox" v-model="params.assistant_mode" /> 🎓 Режим ассистента — без отыгрыша</label>
           <p class="muted" style="margin:2px 0 10px">Персонаж перестаёт «оставаться в образе» и просто выполняет задачу: написать пост, разобрать код, перевести текст. Нужно потому, что в обычном режиме прямо перед вашей репликой стоит напоминание держать роль — и прикладная просьба ему проигрывает, тем сильнее, чем длиннее чат. Для одного сообщения включать тумблер не нужно: напишите <code>((текст))</code> или <code>/ooc текст</code>.</p>
@@ -9896,6 +9942,37 @@ createApp({
             <button v-if="i > 0" class="btn-danger" @click="removeAccount(i)" :aria-label="'Удалить аккаунт ' + a.name">🗑</button>
           </div>
           <div class="row"><button @click="addAccount">+ Аккаунт</button></div>
+          <div class="hr"></div>
+          <!-- Озвучка ElevenLabs для Veo Studio (2.37.0): ключи и голоса — здесь,
+               без .env и перезапуска. Ключ после сохранения не показывается. -->
+          <h3>🎙 Озвучка ElevenLabs (Veo Studio)</h3>
+          <p class="muted">Ключи API ElevenLabs — можно несколько: кончились символы на одном — отметьте другой. Ключ хранится на сервере и в браузер не возвращается (видно только «…ab12»). Голоса — кто чем говорит: модель студии видит этот список и описания, размечает реплики тегами v3 (<code>[whispers]</code>, <code>[laughs]</code>, <code>[sighs]</code>…) и озвучивает.</p>
+          <div v-if="voiceCfg">
+            <div v-for="(k, i) in voiceCfg.keys" :key="'vk' + i" class="acc-row" :class="{ 'is-active': i === voiceCfg.active }">
+              <label class="check acc-pick"><input type="radio" name="el-key" :checked="i === voiceCfg.active" @change="voiceCfg.active = i" :aria-label="'Активный ключ ' + (k.name || i + 1)" /></label>
+              <input v-model="k.name" placeholder="Название" class="acc-name" :aria-label="'Название ключа ' + (i + 1)" />
+              <input v-model="k.key" type="password" autocomplete="off" :placeholder="k.hint ? k.hint + ' (сохранён; пусто — оставить)' : 'ключ xi-api-key'" class="acc-prefix" :aria-label="'Ключ ' + (i + 1)" />
+              <button class="btn-danger" @click="removeVoiceKey(i)" :aria-label="'Удалить ключ ' + (k.name || i + 1)">🗑</button>
+            </div>
+            <div class="row"><button @click="voiceCfg.keys.push({ name: 'Ключ ' + (voiceCfg.keys.length + 1), key: '' })">+ Ключ</button></div>
+            <label>Модель озвучки
+              <select v-model="voiceCfg.model"><option v-for="m in voiceCfg.models" :key="m" :value="m">{{ m }}</option></select></label>
+            <h4>Голоса</h4>
+            <div v-for="(v, i) in voiceCfg.voices" :key="'vv' + i" class="voice-row">
+              <input v-model="v.name" placeholder="Кто (Джеми, рассказчик…)" :aria-label="'Кто говорит, голос ' + (i + 1)" />
+              <input v-model="v.voice_id" list="el-voices" placeholder="voice_id" :aria-label="'voice_id ' + (i + 1)" />
+              <input v-model="v.description" placeholder="Описание: тембр, возраст, манера" class="voice-desc" :aria-label="'Описание голоса ' + (i + 1)" />
+              <button class="btn-danger" @click="voiceCfg.voices.splice(i, 1)" :aria-label="'Удалить голос ' + (v.name || i + 1)">🗑</button>
+            </div>
+            <datalist id="el-voices"><option v-for="rv in remoteVoices" :key="rv.voice_id" :value="rv.voice_id">{{ rv.name }} — {{ rv.description }}</option></datalist>
+            <div class="row" style="gap:6px; flex-wrap:wrap">
+              <button @click="voiceCfg.voices.push({ name: '', voice_id: '', description: '' })">+ Голос</button>
+              <button @click="loadRemoteVoices" :disabled="!voiceCfg.keys.length">Загрузить голоса из ElevenLabs</button>
+              <button class="btn-primary" @click="saveVoiceCfg">Сохранить озвучку</button>
+            </div>
+            <p v-if="remoteVoices.length" class="muted gcp-small">Загружено голосов: {{ remoteVoices.length }} — выбирайте в поле voice_id.</p>
+          </div>
+          <div v-else class="row"><button @click="loadVoiceCfg">Открыть настройки озвучки</button></div>
           <div class="hr"></div>
           <h3>Запасная модель</h3>
           <p class="muted">Если основная модель не ответила (ошибка провайдера, пустой ответ) — ход можно повторить запасной: автоматически или кнопкой «⚡ запасной моделью» в баннере ошибки.</p>

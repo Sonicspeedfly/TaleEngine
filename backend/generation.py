@@ -479,6 +479,15 @@ class GenerationManager:
         сохранение закончится. Любой сбой логируется и уходит клиенту ошибкой:
         раньше `except Exception: pass` молча терял готовый ответ.
         """
+        if on_complete and not job.buffer and not job.discard:
+            # Ход остановили (Stop, потолок) до первого слова, а инструменты уже
+            # сделали оплаченные ролики/картинки — сохраняем их в ответ, иначе
+            # их не видно и уборка Vault удалит их через двое суток.
+            from backend import chat_tools
+
+            tc = chat_tools.current()
+            if tc is not None and (tc.media or tc.images):
+                job.buffer = "🎬" if tc.media else "🎨"
         if not (on_complete and job.buffer) or job.discard:
             return
         self.set_stage(job, "saving")

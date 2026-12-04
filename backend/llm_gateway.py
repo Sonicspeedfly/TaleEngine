@@ -347,7 +347,7 @@ def _merge_params(params: Optional[GenerationParams]) -> dict:
             if key in ("model", "disable_safety", "web_access", "send_avatars",
                        "reasoning_effort", "file_reasoning", "context_tokens",
                        "knowledge_chars", "files_window", "safety_preset", "safety_overrides",
-                       "image_tool"):
+                       "image_tool", "studio", "studio_veo_seconds"):
                 continue
             merged[key] = value
     return merged
@@ -1094,6 +1094,8 @@ async def _stream_once(
     tc = chat_tools.current() if kind == "chat" else None
     if tc is not None and params is not None:
         tc.image_tool = bool(params.image_tool)
+        tc.studio = bool(params.studio)
+        tc.veo_budget = params.studio_veo_seconds
         if params.web_access or not tc.specs():
             tc = None   # поиск Google и свои инструменты вместе Gemini принимает не везде
     # Хвост хода сворачиваем ОДИН раз: раунды с инструментами дописываются
