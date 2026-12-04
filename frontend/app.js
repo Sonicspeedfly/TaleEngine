@@ -6871,15 +6871,29 @@ createApp({
       this.connOk = true;
     },
     // ---------- Озвучка ElevenLabs (2.37.0) ----------
-    async loadVoiceCfg() {
-      try { this.voiceCfg = await this.api("/admin/studio/voice"); } catch (e) { this.showToast("Озвучка: " + e.message); }
+    async loadVoiceCfg(quiet = false) {
+      try { this.voiceCfg = this._voiceSlots(await this.api("/admin/studio/voice")); }
+      catch (e) { if (!quiet) this.showToast("Озвучка: " + e.message); }
+    },
+    // slot — место ключа на сервере: после удаления строк позиции сдвигаются,
+    // а сохранённый ключ надо узнать именно по месту, откуда он пришёл.
+    _voiceSlots(cfg) {
+      (cfg.keys || []).forEach((k, i) => { k.slot = i; });
+      return cfg;
+    },
+    removeVoiceKey(i) {
+      const c = this.voiceCfg;
+      c.keys.splice(i, 1);
+      if (i < c.active) c.active -= 1;
+      else if (i === c.active) c.active = 0;
+      if (c.active >= c.keys.length) c.active = 0;
     },
     async saveVoiceCfg() {
       const c = this.voiceCfg;
-      const keys = c.keys.map((k, i) => ({ name: k.name, key: (k.key || "").trim(), index: k.hint ? i : null }));
+      const keys = c.keys.map((k) => ({ name: k.name, key: (k.key || "").trim(), index: k.hint ? k.slot : null }));
       try {
-        this.voiceCfg = await this.api("/admin/studio/voice", { method: "PUT", body: JSON.stringify({
-          keys, active: c.active, voices: c.voices, model: c.model }) });
+        this.voiceCfg = this._voiceSlots(await this.api("/admin/studio/voice", { method: "PUT", body: JSON.stringify({
+          keys, active: c.active, voices: c.voices, model: c.model }) }));
         this.showToast("Озвучка сохранена");
       } catch (e) { this.showToast("Не сохранилось: " + e.message); }
     },
@@ -8387,7 +8401,7 @@ createApp({
         this.openMemory("state");
         return;
       }
-      if (tab === "connection" && !this.voiceCfg) this.loadVoiceCfg().catch(() => {});
+      if (tab === "connection" && !this.voiceCfg) this.loadVoiceCfg(true);
       if (tab === "memory") {
         this.loadMemStatus();
         this.loadCtxStats();
@@ -9938,7 +9952,7 @@ createApp({
               <label class="check acc-pick"><input type="radio" name="el-key" :checked="i === voiceCfg.active" @change="voiceCfg.active = i" :aria-label="'Активный ключ ' + (k.name || i + 1)" /></label>
               <input v-model="k.name" placeholder="Название" class="acc-name" :aria-label="'Название ключа ' + (i + 1)" />
               <input v-model="k.key" type="password" autocomplete="off" :placeholder="k.hint ? k.hint + ' (сохранён; пусто — оставить)' : 'ключ xi-api-key'" class="acc-prefix" :aria-label="'Ключ ' + (i + 1)" />
-              <button class="btn-danger" @click="voiceCfg.keys.splice(i, 1); if (voiceCfg.active >= voiceCfg.keys.length) voiceCfg.active = 0" :aria-label="'Удалить ключ ' + (k.name || i + 1)">🗑</button>
+              <button class="btn-danger" @click="removeVoiceKey(i)" :aria-label="'Удалить ключ ' + (k.name || i + 1)">🗑</button>
             </div>
             <div class="row"><button @click="voiceCfg.keys.push({ name: 'Ключ ' + (voiceCfg.keys.length + 1), key: '' })">+ Ключ</button></div>
             <label>Модель озвучки

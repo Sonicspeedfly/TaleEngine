@@ -194,6 +194,8 @@ async def save_output(tc, path: str, name: str, kind: str, mime: str, *, show: b
         try:
             uri = await media_vault.put_file(final, f"te-vault/{mid}{os.path.splitext(final)[1]}", mime, name)
         except asyncio.CancelledError:
+            # Stop/потолок хода посреди выгрузки: докачаем фоном (переживает отмену хода).
+            media_vault.start_gcs_upload(mid)
             raise
         except Exception as exc:  # noqa: BLE001
             log.info("Студия: выгрузка %s не удалась: %s", mid, exc)
@@ -467,7 +469,8 @@ def build_assembly(video: list, audio: list, master: str, target: float | None, 
         want = float(target) if target else total
     except (TypeError, ValueError):
         want = total
-    args += ["-t", f"{max(0.1, min(want, total)):.3f}"]
+    # -shortest: если длина файла неизвестна (out_sec больше реальной), apad не тянет тишину часами.
+    args += ["-t", f"{max(0.1, min(want, total)):.3f}", "-shortest"]
     return args + ["-movflags", "+faststart", master]
 
 

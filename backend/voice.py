@@ -58,24 +58,27 @@ async def save(db, data: dict) -> dict:
     from backend.models import AppSetting
 
     old = await load(db)
-    keys = []
+    try:
+        want_active = int(data.get("active") or 0)
+    except (TypeError, ValueError):
+        want_active = 0
+    keys, active = [], 0
     for i, k in enumerate(data.get("keys") or []):
         if not isinstance(k, dict):
             continue
         key = str(k.get("key") or "").strip()
+        # index — место ключа на сервере, каким его отдали браузеру (не позиция строки сейчас)
         if not key and isinstance(k.get("index"), int) and 0 <= k["index"] < len(old["keys"]):
             key = old["keys"][k["index"]]["key"]
         if key:
+            if i == want_active:   # активный — по строке браузера, до выпадения пустых строк
+                active = len(keys)
             keys.append({"name": str(k.get("name") or f"Ключ {len(keys) + 1}")[:60], "key": key[:200]})
     voices = []
     for v in data.get("voices") or []:
         if isinstance(v, dict) and str(v.get("voice_id") or "").strip():
             voices.append({"name": str(v.get("name") or "")[:80], "voice_id": str(v["voice_id"]).strip()[:80],
                            "description": str(v.get("description") or "")[:400]})
-    try:
-        active = int(data.get("active") or 0)
-    except (TypeError, ValueError):
-        active = 0
     cfg = {"keys": keys, "active": active if 0 <= active < len(keys) else 0, "voices": voices[:50],
            "model": data.get("model") if data.get("model") in MODELS else "eleven_v3"}
     row = await db.get(AppSetting, SETTINGS_KEY)

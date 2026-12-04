@@ -94,7 +94,7 @@ class GenerationParams(BaseModel):
         """Пустое/дробное/большое из поля ввода не должно ломать отправку во всех чатах."""
         try:
             return max(0, min(600, round(float(v))))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return 24
 
 

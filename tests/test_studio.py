@@ -228,3 +228,14 @@ async def test_stopped_turn_still_saves_studio_output(monkeypatch):
     finally:
         chat_tools.unbind(tok)
     assert saved.get("content") == "🎬"
+
+
+def test_assembly_unknown_duration_does_not_pad_for_hours(tmp_path):
+    v, o = str(tmp_path / "v.mp4"), str(tmp_path / "o.mp4")
+    m = str(tmp_path / "m.wav")
+    _ff("-f", "lavfi", "-i", "testsrc=size=320x180:rate=25:duration=3", v)
+    _ff("-f", "lavfi", "-i", "sine=frequency=600:duration=2", m)
+    # out_sec 3600 при неизвестной длине файла (duration_ms пуст) — ролик всё равно ~3 с
+    subprocess.run(studio.build_assembly([(v, 0, 3600)], [(m, 0, 2, 0, 1.0, "music")], o, None, False, 180),
+                   check=True, timeout=120)
+    assert _dur(o) < 5  # не часы тишины (-shortest может пережать на долю секунды)

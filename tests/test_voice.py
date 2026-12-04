@@ -88,3 +88,23 @@ async def test_tts_speak_tool(tc, monkeypatch):  # noqa: F811
     assert seen["body"]["text"] == "Тише"
     bad = await studio.run(tc, "tts_speak", {"text": "a", "voice": "../../v1/user"})
     assert bad["result"]["ok"] is False
+
+
+@pytest.mark.asyncio
+async def test_delete_first_key_keeps_right_secrets_and_active():
+    """Браузер шлёт slot — место ключа на сервере; активный — по строке до выпадения пустых."""
+    from backend.database import AsyncSessionLocal, init_db
+
+    await init_db()
+    async with AsyncSessionLocal() as db:
+        await voice.save(db, {"keys": [{"name": "A", "key": "sk_A1111"}, {"name": "B", "key": "sk_B2222"},
+                                       {"name": "C", "key": "sk_C3333"}], "active": 1})
+        # удалили A: строки B (slot 1) и C (slot 2), активна B — теперь строка 0; плюс пустая строка
+        cfg = await voice.save(db, {"keys": [{"name": "B", "key": "", "index": 1}, {"name": "", "key": ""},
+                                             {"name": "C", "key": "", "index": 2}], "active": 0})
+        assert cfg["keys"] == [{"name": "B", "key": "sk_B2222"}, {"name": "C", "key": "sk_C3333"}]
+        assert voice.active_key(cfg) == "sk_B2222"
+        cfg = await voice.save(db, {"keys": [{"name": "B", "key": "", "index": 0}, {"name": "", "key": ""},
+                                             {"name": "C", "key": "", "index": 1}], "active": 2})
+        assert voice.active_key(cfg) == "sk_C3333"
+        await voice.save(db, {"keys": []})
