@@ -6881,6 +6881,15 @@ createApp({
       (cfg.keys || []).forEach((k, i) => { k.slot = i; });
       return cfg;
     },
+    voiceModelLabel(m) {
+      return ({
+        eleven_v4: "Eleven v4 — самая выразительная (теги, звуки, режиссура)",
+        eleven_v4_turbo: "Eleven v4 Turbo — почти как v4, но быстрее",
+        eleven_v3: "Eleven v3 — прошлое поколение (теги)",
+        eleven_multilingual_v2: "Multilingual v2 — без тегов",
+        eleven_flash_v2_5: "Flash v2.5 — быстрая и дешёвая, без тегов",
+      })[m] || m;
+    },
     removeVoiceKey(i) {
       const c = this.voiceCfg;
       c.keys.splice(i, 1);
@@ -9946,7 +9955,7 @@ createApp({
           <!-- Озвучка ElevenLabs для Veo Studio (2.37.0): ключи и голоса — здесь,
                без .env и перезапуска. Ключ после сохранения не показывается. -->
           <h3>🎙 Озвучка ElevenLabs (Veo Studio)</h3>
-          <p class="muted">Ключи API ElevenLabs — можно несколько: кончились символы на одном — отметьте другой. Ключ хранится на сервере и в браузер не возвращается (видно только «…ab12»). Голоса — кто чем говорит: модель студии видит этот список и описания, размечает реплики тегами v3 (<code>[whispers]</code>, <code>[laughs]</code>, <code>[sighs]</code>…) и озвучивает.</p>
+          <p class="muted">Ключи API ElevenLabs — можно несколько: кончились символы на одном — отметьте другой. Ключ хранится на сервере и в браузер не возвращается (видно только «…ab12»). Голоса — кто чем говорит: модель студии видит этот список и описания, размечает реплики аудио-тегами (<code>[whispers]</code>, <code>[laughs]</code>, <code>[sighs]</code>…; в Eleven v4 — ещё и звуки вроде <code>[door slams]</code> и режиссура <code>[said angrily]</code>) и озвучивает.</p>
           <div v-if="voiceCfg">
             <div v-for="(k, i) in voiceCfg.keys" :key="'vk' + i" class="acc-row" :class="{ 'is-active': i === voiceCfg.active }">
               <label class="check acc-pick"><input type="radio" name="el-key" :checked="i === voiceCfg.active" @change="voiceCfg.active = i" :aria-label="'Активный ключ ' + (k.name || i + 1)" /></label>
@@ -9956,7 +9965,7 @@ createApp({
             </div>
             <div class="row"><button @click="voiceCfg.keys.push({ name: 'Ключ ' + (voiceCfg.keys.length + 1), key: '' })">+ Ключ</button></div>
             <label>Модель озвучки
-              <select v-model="voiceCfg.model"><option v-for="m in voiceCfg.models" :key="m" :value="m">{{ m }}</option></select></label>
+              <select v-model="voiceCfg.model"><option v-for="m in voiceCfg.models" :key="m" :value="m">{{ voiceModelLabel(m) }}</option></select></label>
             <h4>Голоса</h4>
             <div v-for="(v, i) in voiceCfg.voices" :key="'vv' + i" class="voice-row">
               <input v-model="v.name" placeholder="Кто (Джеми, рассказчик…)" :aria-label="'Кто говорит, голос ' + (i + 1)" />

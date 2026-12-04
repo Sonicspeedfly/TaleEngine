@@ -109,7 +109,7 @@ def specs(tc=None) -> list[dict]:
     if cfg and cfg.get("keys"):
         from backend import voice
 
-        out.append(voice.tool_spec(cfg.get("voices") or [], cfg.get("model") or "eleven_v3"))
+        out.append(voice.tool_spec(cfg.get("voices") or [], cfg.get("model") or voice.DEFAULT_MODEL))
     return out
 
 
