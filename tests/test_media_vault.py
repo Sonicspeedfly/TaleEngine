@@ -196,19 +196,21 @@ async def test_lazy_mirror_through_target_account_proxy(client, tmp_path, monkey
         item = await _until_copied(mid)
         if True:
             assert item.gcs_status == "ready" and media_vault.copy_uri(item, "").startswith("gs://files-main/")
-        assert calls[0]["alias"] == "gemini-pro" and calls[0]["bytes"] == len(RAW)
+        # (в общем прогоне фоном могут докачиваться копии файлов прошлых тестов — смотрим по псевдониму)
+        assert any(c["alias"] == "gemini-pro" and c["bytes"] == len(RAW) for c in calls)
         # Модель второго аккаунта: копии нет — догрузка через «sis/gemini-pro», и ссылка её же бакета.
         msgs = [{"role": "user", "content": [{"type": "text", "text": "см"},
                                              {"type": "image_url", "image_url": {"url": "vault://" + mid}}]}]
         conn = client.get("/api/settings/connection").json()
         out = await media_vault.resolve_refs(msgs, "litellm_proxy/sis/gemini-pro", conn, wait=10)
         assert out[0]["content"][1]["image_url"]["url"].startswith("gs://files-sis/")
-        assert calls[-1]["alias"] == "sis/gemini-pro" and calls[-1]["bytes"] == len(RAW)
+        sis = [c for c in calls if c["alias"] == "sis/gemini-pro"]
+        assert len(sis) == 1 and sis[0]["bytes"] == len(RAW)
         assert msgs[0]["content"][1]["image_url"]["url"] == "vault://" + mid     # исходный список не тронут
         # Повтор — уже без загрузки.
-        n = len(calls)
         again = await media_vault.resolve_refs(msgs, "litellm_proxy/sis/gemini-pro", conn, wait=10)
-        assert again[0]["content"][1]["image_url"]["url"].startswith("gs://files-sis/") and len(calls) == n
+        assert again[0]["content"][1]["image_url"]["url"].startswith("gs://files-sis/")
+        assert len([c for c in calls if c["alias"] == "sis/gemini-pro"]) == 1
         async with AsyncSessionLocal() as db:
             item = await db.get(models.MediaItem, mid)
         assert set(media_vault.copies(item)) == {"", "sis/"}
@@ -258,9 +260,10 @@ async def test_fallback_compressed_extract_when_storage_fails(client, tmp_path, 
         assert blocks[1]["image_url"]["url"].startswith("data:video/mp4;base64,")
         assert blocks[1]["image_url"]["format"] == "video/mp4"
         # Неудача недавно — файл не гонится через прокси снова на каждый запрос.
-        n = len(calls)
+        size = clip.stat().st_size
+        n = len([c for c in calls if c["bytes"] == size])
         await media_vault.resolve_refs(msgs, "gemini-pro", conn, wait=5)
-        assert len(calls) == n
+        assert len([c for c in calls if c["bytes"] == size]) == n
         # Выжимка не влезает — пометка, а не ошибка хода.
         monkeypatch.setattr(media_vault, "INLINE_FALLBACK_MB", 0.0001)
         monkeypatch.setattr(media_vault.compressed_extract, "__defaults__", (0.0001,))
