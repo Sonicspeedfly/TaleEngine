@@ -453,7 +453,14 @@ async def sweep(now_ts: float | None = None) -> int:
         for item in items:
             age = (now_dt - item.created_at).total_seconds() if item.created_at else 0
             stale = (item.status == "receiving" and age > RECEIVING_TTL)
-            if not stale and item.status == "stored" and age > UNUSED_TTL:
+            if item.kind == "speech":
+                # Озвучка реплики (2.39.0): живёт, пока на неё ссылается сообщение
+                # (Message.tts), а не вложения. Удалили сообщение или переозвучили — убираем.
+                if age > 3600:
+                    used = (await db.execute(select(models.Message.id).where(
+                        cast(models.Message.tts, String).like(f"%{item.id}%")).limit(1))).first()
+                    stale = used is None
+            elif not stale and item.status == "stored" and age > UNUSED_TTL:
                 used = (await db.execute(select(models.Message.id).where(
                     cast(models.Message.attachments, String).like(f"%{item.id}%")).limit(1))).first()
                 stale = used is None

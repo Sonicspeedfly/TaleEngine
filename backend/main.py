@@ -28,6 +28,7 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timezone as _tz
 from pathlib import Path
 
+import httpx
 from fastapi import (
     Body,
     Depends,
@@ -74,6 +75,7 @@ from backend import (
     messenger,
     models,
     native_io,
+    speech,
     telegram_runtime,
     turn_events,
     usage_stats,
@@ -802,6 +804,7 @@ async def _characters_out(db, chars) -> list[dict]:
     for c in chars:
         d = {name: getattr(c, name) for name in CharacterRead.model_fields if name != "avatar_path"}
         d["avatar_path"] = pub.get(c.id)
+        d["voice"] = speech.char_voice(c.voice)
         out.append(d)
     return out
 
@@ -867,6 +870,8 @@ async def update_character(
         raise HTTPException(403, "Общего персонажа меняет только администратор")
     if "pinned" in data:  # флаг снаружи -> дата внутри (см. update_session)
         char.pinned_at = _utcnow() if data.pop("pinned") else None
+    if "voice" in data:   # голос персонажа — только известные поля, в пределах
+        data["voice"] = speech.char_voice(data["voice"])
     for key, value in data.items():
         setattr(char, key, value)
     await db.commit()
@@ -1944,6 +1949,8 @@ async def get_messages(
             # «побочная сцена»; полная мета — GET /messages/{id}/horae.
             "horae_brief": horae_state.message_brief(horae_engine.active_meta(m.horae, m.active_swipe)),
             "horae_side": horae_engine.is_side(m.horae),
+            # Готовая озвучка этого текста (2.39.0) — плеер сразу, без запроса в ElevenLabs.
+            "tts": speech.brief(m) if m.role == "assistant" else None,
         }
         for m in rows
     ]
@@ -5811,6 +5818,90 @@ async def studio_voice_list(user=Depends(current_user), db: AsyncSession = Depen
     except ValueError as exc:
         raise HTTPException(400, str(exc))
     except Exception as exc:  # noqa: BLE001 — сеть/таймаут
+        raise HTTPException(502, f"ElevenLabs недоступен: {exc}")
+
+
+# ---------- Голос персонажа: озвучка реплик (2.39.0) ----------
+# Ключи ElevenLabs — «Подключение» (backend/voice.py); голос, манера и ползунки —
+# карточка персонажа (Character.voice). Озвучка кэшируется на сообщении.
+
+_voices_cache: dict = {"at": 0.0, "key": "", "voices": []}
+
+
+@app.get("/api/voice/voices")
+async def voice_voices(force: bool = False, db: AsyncSession = Depends(get_session)):
+    """Голоса аккаунта ElevenLabs (активный ключ) — для выбора голоса персонажа. Ключ не отдаётся."""
+    from backend import voice
+
+    cfg = await voice.load(db)
+    key = voice.active_key(cfg)
+    if not key:
+        raise HTTPException(400, "Нет ключа ElevenLabs — добавьте его во вкладке «Подключение»")
+    fresh = time.monotonic() - _voices_cache["at"] < 600 and _voices_cache["key"] == key
+    if not force and fresh:
+        return {"voices": _voices_cache["voices"], "model": cfg.get("model")}
+    try:
+        voices = await voice.list_remote(cfg)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(502, f"ElevenLabs недоступен: {exc}")
+    _voices_cache.update(at=time.monotonic(), key=key, voices=voices)
+    return {"voices": voices, "model": cfg.get("model")}
+
+
+@app.post("/api/voice/speak-message")
+async def voice_speak_message(payload: dict = Body(...), user=Depends(current_user),
+                              db: AsyncSession = Depends(get_session)):
+    """
+    Озвучить реплику ассистента голосом её персонажа. Кэш: тот же текст тем же
+    голосом — готовый файл сразу (ни ElevenLabs, ни LLM). force_regenerate —
+    переозвучить; custom_text — свой текст (как есть, без режиссуры).
+    """
+    try:
+        message_id = int(str(payload.get("message_id") or "").strip())
+    except ValueError:
+        raise HTTPException(422, "Нужен message_id")
+    msg = await db.get(models.Message, message_id)
+    if msg is None:
+        raise HTTPException(404, "Сообщение не найдено")
+    sess = await db.get(models.ChatSession, msg.session_id)
+    if not await _can_access_session(db, sess, user):
+        raise HTTPException(403, "Нет доступа к этому чату")
+    if msg.role != "assistant":
+        raise HTTPException(400, "Озвучиваются реплики персонажа")
+    custom = payload.get("custom_text")
+    custom = str(custom) if isinstance(custom, str) and custom.strip() else None
+    try:
+        return await speech.speak_message(db, msg, sess, user, await get_connection(db), custom_text=custom,
+                                          force=bool(payload.get("force_regenerate")))
+    except speech.SpeechError as exc:
+        raise HTTPException(400, str(exc))
+    except media_vault.VaultError as exc:
+        raise HTTPException(400, str(exc))
+    except httpx.HTTPError as exc:
+        raise HTTPException(502, f"ElevenLabs недоступен: {exc}")
+
+
+@app.post("/api/voice/test")
+async def voice_test(payload: dict = Body(...), user=Depends(current_user),
+                     db: AsyncSession = Depends(get_session)):
+    """Тестовая фраза в характере: голос из формы (можно ещё не сохранённый)."""
+    try:
+        cid = int(payload.get("character_id") or 0)
+    except (TypeError, ValueError):
+        cid = 0
+    char = await db.get(models.Character, cid) if cid else None
+    if char is None:
+        raise HTTPException(404, "Персонаж не найден")
+    if user is not None and user.role != "admin" and char.owner_id not in (None, user.id):
+        raise HTTPException(403, "Нет доступа к этому персонажу")
+    cv = speech.char_voice(payload.get("voice") if isinstance(payload.get("voice"), dict) else char.voice)
+    try:
+        return await speech.sample(db, char, cv, await get_connection(db))
+    except speech.SpeechError as exc:
+        raise HTTPException(400, str(exc))
+    except httpx.HTTPError as exc:
         raise HTTPException(502, f"ElevenLabs недоступен: {exc}")
 
 

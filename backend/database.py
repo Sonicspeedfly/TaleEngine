@@ -335,6 +335,7 @@ def _sqlite_add_missing_columns(sync_conn) -> None:
             "horae": "JSON",
             "author_id": "INTEGER",
             "address": "VARCHAR(16)",
+            "tts": "JSON",
         },
         "horae_entries": {
             "character_id": "INTEGER",
@@ -350,6 +351,7 @@ def _sqlite_add_missing_columns(sync_conn) -> None:
             "post_history_instructions": "TEXT DEFAULT ''",
             "pinned_at": "DATETIME",
             "horae_profile": "JSON",
+            "voice": "JSON",
         },
         "personas": {
             "owner_id": "INTEGER",

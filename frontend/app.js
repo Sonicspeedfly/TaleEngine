@@ -79,6 +79,102 @@ const MEM_UI_FIELDS = [
   ["memory_snapshot_tokens", "memorySnapshotTokens", "snapshot_tokens"],
 ];
 
+// ---------- Плеер озвучки реплики (2.39.0) ----------
+// Компактная полоса под сообщением: ▶/⏸, перемотка, время, скорость 1.0/1.2/1.5,
+// «📝 Режиссёрский текст» (с тегами — можно поправить и переозвучить), скачать.
+// Одновременно играет одна озвучка: запуск другой ставит эту на паузу.
+const TTS_RATES = [1, 1.2, 1.5];
+const TtsPlayer = {
+  props: { tts: Object, src: String, busy: Boolean, play: Number, fileName: String },
+  emits: ["regenerate", "speak-text"],
+  data() {
+    return { playing: false, cur: 0, dur: 0, rate: 1, showScript: false, editing: false, draft: "" };
+  },
+  computed: {
+    total() { return this.dur || (this.tts && this.tts.duration_sec) || 0; },
+    scriptHtml() {
+      const esc = (t) => String(t || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+      return esc(this.tts && this.tts.directed_script).replace(/\[([^\]\n]{1,60})\]/g, '<span class="tts-tag">[$1]</span>');
+    },
+  },
+  watch: {
+    play() { this.$nextTick(() => this.start()); },
+    src() { this.playing = false; this.cur = 0; this.dur = 0; },
+  },
+  mounted() {
+    this._other = (e) => { if (e.detail !== this && this.$refs.a && !this.$refs.a.paused) this.$refs.a.pause(); };
+    window.addEventListener("tts-play", this._other);
+    if (this.play) this.$nextTick(() => this.start());
+  },
+  beforeUnmount() { window.removeEventListener("tts-play", this._other); },
+  methods: {
+    fmt(s) {
+      s = Math.max(0, Math.floor(s || 0));
+      return String(Math.floor(s / 60)).padStart(2, "0") + ":" + String(s % 60).padStart(2, "0");
+    },
+    start() {
+      const a = this.$refs.a;
+      if (!a) return;
+      a.playbackRate = this.rate;
+      a.play().catch(() => {});
+    },
+    toggle() {
+      const a = this.$refs.a;
+      if (!a) return;
+      if (a.paused) this.start(); else a.pause();
+    },
+    onPlay() { this.playing = true; window.dispatchEvent(new CustomEvent("tts-play", { detail: this })); },
+    seek(e) {
+      const a = this.$refs.a;
+      if (a && isFinite(+e.target.value)) a.currentTime = +e.target.value;
+    },
+    cycleRate() {
+      this.rate = TTS_RATES[(TTS_RATES.indexOf(this.rate) + 1) % TTS_RATES.length];
+      if (this.$refs.a) this.$refs.a.playbackRate = this.rate;
+    },
+    editScript() { this.draft = (this.tts && this.tts.directed_script) || ""; this.editing = true; },
+    speakDraft() {
+      const t = this.draft.trim();
+      if (!t) return;
+      this.editing = false;
+      this.$emit("speak-text", t);
+    },
+  },
+  template: `
+    <div class="tts-bar" role="group" aria-label="Озвучка сообщения">
+      <audio ref="a" :src="src" preload="metadata" @play="onPlay" @pause="playing = false" @ended="playing = false; cur = 0"
+             @timeupdate="cur = $event.target.currentTime" @loadedmetadata="dur = isFinite($event.target.duration) ? $event.target.duration : 0"></audio>
+      <div class="tts-row">
+        <button class="tts-play" @click="toggle" :aria-label="playing ? 'Пауза' : 'Слушать озвучку'" :title="playing ? 'Пауза' : 'Слушать'">{{ playing ? '⏸' : '▶' }}</button>
+        <input class="tts-seek" type="range" min="0" :max="total || 0" step="0.1" :value="cur" @input="seek"
+               :style="{ '--p': total ? (cur / total * 100) + '%' : '0%' }" aria-label="Перемотка озвучки" />
+        <span class="tts-time">{{ fmt(cur) }} / {{ fmt(total) }}</span>
+        <button class="tts-rate" @click="cycleRate" :aria-label="'Скорость ' + rate + 'x'" title="Скорость воспроизведения">{{ rate.toFixed(1) }}x</button>
+        <button class="tts-btn" @click="showScript = !showScript" :aria-expanded="showScript ? 'true' : 'false'"
+                title="Текст, который ушёл в озвучку — с тегами эмоций">📝<span class="tts-lbl"> Режиссёрский текст</span></button>
+        <a class="tts-btn" :href="src" :download="fileName || 'озвучка.mp3'" title="Скачать mp3" aria-label="Скачать озвучку">⬇</a>
+        <button class="tts-btn" @click="$emit('regenerate')" :disabled="busy" title="Переозвучить заново (ElevenLabs, платно)"
+                aria-label="Переозвучить">↻</button>
+      </div>
+      <div v-if="showScript" class="tts-script">
+        <template v-if="!editing">
+          <div class="tts-script-text" v-html="scriptHtml"></div>
+          <div class="tts-script-meta">
+            <span v-if="tts.voice_name">🎙 {{ tts.voice_name }}</span><span v-if="tts.model"> · {{ tts.model }}</span>
+            <button class="tts-btn" @click="editScript" title="Поправить теги и озвучить этот текст">✎ Поправить</button>
+          </div>
+        </template>
+        <template v-else>
+          <textarea v-model="draft" rows="4" aria-label="Текст для озвучки с тегами"></textarea>
+          <div class="tts-script-meta">
+            <button class="btn-primary" @click="speakDraft" :disabled="busy">🔊 Озвучить этот текст</button>
+            <button @click="editing = false">Отмена</button>
+          </div>
+        </template>
+      </div>
+    </div>`,
+};
+
 createApp({
   data() {
     return {
@@ -435,7 +531,14 @@ createApp({
       // Замеры делаются на КЛИЕНТЕ: токенизатор провайдера браузеру недоступен,
       // поэтому скорость считается по приросту символов и честно подписана оценкой.
       ctxStats: null,          // отчёт инспектора: веса блоков, обрезка, память
-      liveUsage: null,         // 2.33.0: живые окна лимитов (60 с / 5 ч) по моделям
+      liveUsage: null,
+      ttsBusy: {},             // 2.39.0: id сообщения → озвучивается
+      ttsPlay: {},             // id сообщения → «нажали 🔊» (плеер стартует)
+      elVoices: null,          // голоса аккаунта ElevenLabs для вкладки «Персонаж»
+      elVoicesErr: "",
+      elModel: "",
+      voiceSearch: "",
+      voiceTest: { busy: false, audio: "", script: "" },         // 2.33.0: живые окна лимитов (60 с / 5 ч) по моделям
       voiceCfg: null,          // 2.37.0: озвучка ElevenLabs (ключи — только «…ab12»)
       remoteVoices: [],
       ctxBusy: false,
@@ -1660,6 +1763,7 @@ createApp({
           system_prompt: c.system_prompt, mes_example: c.mes_example || "",
           post_history_instructions: c.post_history_instructions || "",
           model: c.model, avatar_path: c.avatar_path,
+          ...(c.voice ? { voice: c.voice } : {}),
         }),
       });
       await this.loadCharacters();
@@ -6870,6 +6974,94 @@ createApp({
       this.connStatus = "Сохранено";
       this.connOk = true;
     },
+    // ---------- Голос персонажа: озвучка реплик (2.39.0) ----------
+    // Озвучка сообщения, если она про текущий текст (после свайпа/правки — нет).
+    ttsOf(m) {
+      const t = m && m.tts;
+      if (!t) return null;
+      const map = this._ttsSeen || (this._ttsSeen = new WeakMap());
+      const raw = Vue.toRaw(t);
+      if (!map.has(raw)) map.set(raw, m.content);
+      return map.get(raw) === m.content ? t : null;
+    },
+    async speakMessage(m, opts = {}) {
+      if (!m || typeof m.id !== "number" || this.ttsBusy[m.id]) return;
+      if (this.ttsOf(m) && !opts.force && opts.text == null) {   // уже озвучено — играем сразу
+        this.ttsPlay = { ...this.ttsPlay, [m.id]: Date.now() };
+        return;
+      }
+      this.ttsBusy = { ...this.ttsBusy, [m.id]: true };
+      try {
+        const body = { message_id: String(m.id) };
+        if (opts.force) body.force_regenerate = true;
+        if (opts.text != null) body.custom_text = opts.text;
+        const res = await this.api("/voice/speak-message", { method: "POST", body: JSON.stringify(body) });
+        const live = this.messages.find((x) => x.id === m.id) || m;
+        live.tts = res;
+        this.ttsPlay = { ...this.ttsPlay, [m.id]: Date.now() };
+      } catch (e) {
+        this.showToast("Озвучка: " + e.message);
+      } finally {
+        const b = { ...this.ttsBusy };
+        delete b[m.id];
+        this.ttsBusy = b;
+      }
+    },
+    ttsFileName(m) {
+      const who = m.speaker_name || this.chatCharName || "Озвучка";
+      return (who + " — сообщение " + m.id + ".mp3").replace(/[\\/:*?"<>|]+/g, "_");
+    },
+    charVoice() {
+      const c = this.charEdit;
+      if (!c) return null;
+      if (!c.voice) c.voice = { voice_id: "", voice_name: "", voice_description: "", directing_enabled: true,
+        voice_settings: { stability: 0.38, similarity_boost: 0.8, style: 0.3, use_speaker_boost: true } };
+      return c.voice;
+    },
+    async ensureVoices(force = false) {
+      if (this.elVoices && !force) return;
+      this.elVoicesErr = "";
+      try {
+        const r = await this.api("/voice/voices" + (force ? "?force=true" : ""));
+        this.elVoices = r.voices || [];
+        this.elModel = r.model || "";
+      } catch (e) {
+        this.elVoices = [];
+        this.elVoicesErr = e.message;
+      }
+    },
+    filteredVoices() {
+      const q = (this.voiceSearch || "").trim().toLowerCase();
+      const list = this.elVoices || [];
+      return q ? list.filter((v) => ((v.name || "") + " " + (v.description || "")).toLowerCase().includes(q)) : list;
+    },
+    pickCharVoice(id) {
+      const v = this.charVoice();
+      const found = (this.elVoices || []).find((x) => x.voice_id === id);
+      v.voice_id = id;
+      if (found) {
+        v.voice_name = found.name || "";
+        if (!v.voice_description && found.description) v.voice_description = found.description;
+      }
+      this.saveCharacter();
+    },
+    voicePreviewUrl() {
+      const v = this.charEdit && this.charEdit.voice;
+      const found = v && (this.elVoices || []).find((x) => x.voice_id === v.voice_id);
+      return (found && found.preview_url) || "";
+    },
+    async testCharVoice() {
+      const c = this.charEdit;
+      if (!c || this.voiceTest.busy) return;
+      this.voiceTest = { busy: true, audio: "", script: "" };
+      try {
+        const r = await this.api("/voice/test", { method: "POST", body: JSON.stringify({ character_id: c.id, voice: c.voice }) });
+        this.voiceTest = { busy: false, audio: r.audio, script: r.script };
+      } catch (e) {
+        this.voiceTest = { busy: false, audio: "", script: "" };
+        this.showToast("Проба голоса: " + e.message);
+      }
+    },
     // ---------- Озвучка ElevenLabs (2.37.0) ----------
     async loadVoiceCfg(quiet = false) {
       try { this.voiceCfg = this._voiceSlots(await this.api("/admin/studio/voice")); }
@@ -9053,6 +9245,13 @@ createApp({
             </div>
             <!-- обычный режим: markdown; двойной клик — быстрое редактирование -->
             <div v-else v-html="renderMd(horaeStrip(m.content))" @dblclick="startEdit(m)"></div>
+            <!-- Озвучка реплики (2.39.0): пока генерируется — «волна», потом плеер. -->
+            <div v-if="ttsBusy[m.id] && !ttsOf(m)" class="tts-loading" role="status" aria-live="polite">
+              <span class="tts-wave" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></span> Озвучиваю голосом персонажа…
+            </div>
+            <tts-player v-if="ttsOf(m)" :tts="ttsOf(m)" :src="vaultMediaUrl(ttsOf(m).media_id)" :busy="!!ttsBusy[m.id]"
+                        :play="ttsPlay[m.id] || 0" :file-name="ttsFileName(m)"
+                        @regenerate="speakMessage(m, { force: true })" @speak-text="(t) => speakMessage(m, { text: t })"></tts-player>
             <!-- предпросмотр вложений сообщения -->
             <div v-if="m.attachments && m.attachments.length" class="attachments">
               <template v-for="(a, ai) in m.attachments" :key="ai">
@@ -9137,6 +9336,13 @@ createApp({
               <button v-if="!m.canvas_id" class="btn-icon" @click="startEdit(m)" title="Редактировать" aria-label="Редактировать">✎</button>
               <button v-if="!m.canvas_id && m.role === 'assistant' && m.id === lastAssistantId" class="btn-icon"
                       @click="regenerate" title="Перегенерировать" aria-label="Перегенерировать">↻</button>
+              <!-- 2.39.0: озвучить реплику голосом персонажа (ElevenLabs). Уже
+                   озвученная играет сразу — повторно в ElevenLabs не уходит. -->
+              <button v-if="!m.canvas_id && m.role === 'assistant' && typeof m.id === 'number'"
+                      :class="['btn-icon', 'msg-speak', ttsBusy[m.id] ? 'is-busy' : '']" @click="speakMessage(m)"
+                      :aria-busy="ttsBusy[m.id] ? 'true' : null"
+                      :title="ttsBusy[m.id] ? 'Озвучиваю…' : (ttsOf(m) ? 'Слушать озвучку' : 'Озвучить голосом персонажа')"
+                      :aria-label="ttsBusy[m.id] ? 'Озвучиваю' : (ttsOf(m) ? 'Слушать озвучку' : 'Озвучить голосом персонажа')">🔊</button>
               <button class="btn-icon" @click="deleteMessage(m)" :disabled="!!busyMsg[m.id]"
                       :aria-busy="busyMsg[m.id] === 'del' ? 'true' : null"
                       :title="busyMsg[m.id] === 'del' ? 'Удаляю…' : 'Удалить'" aria-label="Удалить">{{ busyMsg[m.id] === 'del' ? '…' : '🗑' }}</button>
@@ -10075,6 +10281,59 @@ createApp({
             <p class="muted" style="margin:-4px 0 10px">💡 «Инструкции перед ответом» — самая мощная позиция: то, что персонаж обязан соблюдать всегда. Подхватываются и из карточек SillyTavern.</p>
             <label>Модель персонажа (необязательно)
               <input v-model="charEdit.model" placeholder="пусто — модель из настроек генерации" @change="saveCharacter" /></label>
+            <!-- 2.39.0: голос персонажа. Ключи ElevenLabs — во вкладке «Подключение»;
+                 здесь — чем и как говорит именно этот персонаж. -->
+            <section class="voice-card" v-if="charVoice()" aria-labelledby="char-voice-h">
+              <h4 id="char-voice-h">🎙 Голос персонажа (ElevenLabs)</h4>
+              <p class="muted">Ключ и аккаунт — во вкладке «Подключение». Здесь — голос, манера и подача этого персонажа:
+                кнопка 🔊 у его реплик озвучивает их этим голосом.</p>
+              <div class="voice-pick">
+                <input v-model="voiceSearch" placeholder="🔎 Поиск голоса аккаунта…" @focus="ensureVoices()"
+                       aria-label="Поиск голоса по имени и описанию" />
+                <button @click="ensureVoices(true)" title="Обновить список голосов" aria-label="Обновить список голосов">↻</button>
+              </div>
+              <select :value="charEdit.voice.voice_id" @focus="ensureVoices()" @change="pickCharVoice($event.target.value)"
+                      aria-label="Голос из аккаунта ElevenLabs">
+                <option value="">— выберите голос —</option>
+                <option v-if="charEdit.voice.voice_id && !(elVoices || []).some((v) => v.voice_id === charEdit.voice.voice_id)"
+                        :value="charEdit.voice.voice_id">{{ charEdit.voice.voice_name || charEdit.voice.voice_id }} (указан вручную)</option>
+                <option v-for="v in filteredVoices()" :key="v.voice_id" :value="v.voice_id">{{ v.name }}{{ v.description ? ' — ' + v.description : '' }}</option>
+              </select>
+              <p v-if="elVoicesErr" class="field-hint">{{ elVoicesErr }}</p>
+              <div class="voice-pick">
+                <input v-model.trim="charEdit.voice.voice_id" placeholder="Voice ID вручную" @change="saveCharacter"
+                       aria-label="Voice ID вручную" />
+                <input v-model="charEdit.voice.voice_name" placeholder="Название голоса" @change="saveCharacter"
+                       aria-label="Название голоса" />
+              </div>
+              <audio v-if="voicePreviewUrl()" :src="voicePreviewUrl()" controls preload="none" class="voice-preview"
+                     aria-label="Образец голоса из ElevenLabs (бесплатно)"></audio>
+              <label>Характер и манера речи персонажа
+                <textarea rows="3" v-model="charEdit.voice.voice_description" @change="saveCharacter"
+                          placeholder="Возраст, тембр, темп, привычки: «хрипловатый, усталый, говорит медленно, с ленивой усмешкой»"></textarea></label>
+              <label>Стабильность <span class="range-val">{{ charEdit.voice.voice_settings.stability.toFixed(2) }}</span>
+                <input type="range" min="0" max="1" step="0.01" v-model.number="charEdit.voice.voice_settings.stability" @change="saveCharacter" /></label>
+              <p class="field-hint">Меньше — живее и эмоциональнее, больше — ровнее и предсказуемее.</p>
+              <label>Чёткость / сходство с голосом <span class="range-val">{{ charEdit.voice.voice_settings.similarity_boost.toFixed(2) }}</span>
+                <input type="range" min="0" max="1" step="0.01" v-model.number="charEdit.voice.voice_settings.similarity_boost" @change="saveCharacter" /></label>
+              <label>Преувеличение стиля <span class="range-val">{{ charEdit.voice.voice_settings.style.toFixed(2) }}</span>
+                <input type="range" min="0" max="1" step="0.01" v-model.number="charEdit.voice.voice_settings.style" @change="saveCharacter" /></label>
+              <p v-if="(elModel || '').startsWith('eleven_v4')" class="field-hint">Модель озвучки — {{ elModel }}: она использует только
+                стабильность и сходство; «Преувеличение стиля» и усиление голоса действуют на v3/v2.</p>
+              <label class="check"><input type="checkbox" v-model="charEdit.voice.voice_settings.use_speaker_boost" @change="saveCharacter" />
+                Усиление сходства (Speaker Boost)</label>
+              <label class="check"><input type="checkbox" v-model="charEdit.voice.directing_enabled" @change="saveCharacter" />
+                <span>Умная эмоциональная режиссура (теги v3/v4): перед озвучкой быстрая модель расставит
+                <code>[sighs]</code>, <code>[whispers]</code>, паузы — под характер и настроение реплики</span></label>
+              <div class="row voice-test">
+                <button @click="testCharVoice" :disabled="voiceTest.busy || !charEdit.voice.voice_id">
+                  {{ voiceTest.busy ? '⏳ Записываю…' : '▶ Прослушать тестовую фразу' }}</button>
+              </div>
+              <div v-if="voiceTest.audio" class="voice-test-out">
+                <audio :src="voiceTest.audio" controls autoplay aria-label="Тестовая фраза"></audio>
+                <div class="muted">«{{ voiceTest.script }}»</div>
+              </div>
+            </section>
             <button class="btn-primary" @click="saveCharacter">💾 Сохранить сейчас</button>
           </div>
           <p v-else class="muted">Выберите персонажа слева.</p>
@@ -11298,4 +11557,5 @@ createApp({
   .component("horae-msg", (window.HoraeUI && window.HoraeUI.components.HoraeMsg) || { render: () => null })
   // Плавающий плеер из player.js; не загрузился — файлы играют в ленте, как раньше.
   .component("media-dock", (window.TalePlayer && window.TalePlayer.MediaDock) || { render: () => null })
+  .component("tts-player", TtsPlayer)
   .mount("#app");
