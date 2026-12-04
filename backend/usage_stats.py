@@ -82,6 +82,85 @@ def extract_usage(response_or_chunk) -> dict:
     return out
 
 
+# ============ Живые окна лимитов (2.33.0): 60 с и 5 часов, по моделям ============
+# Каждая попытка запроса к модели — событие с временем (а не HH:MM:SS) и
+# аккаунтом в имени модели («acc2/…»). Неудачи и 429 тоже считаются: Google
+# считает и их. Вход известен точно только после ответа, до этого — оценка.
+import collections as _collections
+
+_live: "_collections.deque[dict]" = _collections.deque(maxlen=20000)
+_headers: dict[str, dict] = {}
+WINDOW_S = 60
+LONG_WINDOW_S = 5 * 3600
+_RATE_KEYS = ("x-ratelimit-remaining-tokens", "x-ratelimit-remaining-requests", "x-ratelimit-limit-tokens",
+              "x-ratelimit-limit-requests", "x-ratelimit-reset-tokens", "x-ratelimit-reset-requests")
+
+
+def _clean_model(model: str) -> str:
+    model = model or ""
+    return model.split("/", 1)[1] if model.startswith("litellm_proxy/") else model
+
+
+def live_begin(kind: str, model: str, est_prompt: int = 0) -> dict:
+    """Начало запроса к модели: событие в окне (вход — пока оценкой)."""
+    ev = {"t": time.time(), "kind": kind, "model": _clean_model(model), "est": int(est_prompt or 0),
+          "prompt": 0, "completion": 0, "status": "pending"}
+    _live.append(ev)
+    return ev
+
+
+def live_end(ev: dict | None, usage: dict | None = None, status: str = "ok") -> None:
+    if not ev:
+        return
+    ev["status"] = status
+    if usage:
+        ev["prompt"] = int(usage.get("prompt") or 0)
+        ev["completion"] = int(usage.get("completion") or 0)
+
+
+def live_headers(model: str, headers) -> None:
+    """Заголовки лимитов от прокси (x-ratelimit-*), если он их шлёт."""
+    if not headers:
+        return
+    try:
+        got = {k: str(headers.get(k) or headers.get("llm_provider-" + k) or "") for k in _RATE_KEYS}
+    except Exception:  # noqa: BLE001
+        return
+    got = {k: v for k, v in got.items() if v}
+    if got:
+        _headers[_clean_model(model)] = {**got, "at": time.time()}
+
+
+def live_summary(now: float | None = None) -> dict:
+    """Окна по моделям: вход/выход/запросы за 60 с, запросы за 5 ч, когда освободится."""
+    now = now or time.time()
+    by: dict[str, dict] = {}
+    for ev in list(_live):
+        age = now - ev["t"]
+        if age > LONG_WINDOW_S:
+            continue
+        m = by.setdefault(ev["model"], {"model": ev["model"], "itpm": 0, "otpm": 0, "rpm": 0, "r429": 0,
+                                        "req_5h": 0, "oldest_60": None, "oldest_5h": None, "pending": 0})
+        m["req_5h"] += 1
+        m["oldest_5h"] = ev["t"] if m["oldest_5h"] is None else min(m["oldest_5h"], ev["t"])
+        if age <= WINDOW_S:
+            m["rpm"] += 1
+            m["itpm"] += ev["prompt"] or ev["est"]
+            m["otpm"] += ev["completion"]
+            m["r429"] += ev["status"] == "429"
+            m["pending"] += ev["status"] == "pending"
+            m["oldest_60"] = ev["t"] if m["oldest_60"] is None else min(m["oldest_60"], ev["t"])
+    out = []
+    for m in by.values():
+        m["decay_in"] = round(m["oldest_60"] + WINDOW_S - now, 1) if m["oldest_60"] else 0
+        m["free_5h_in"] = round(m["oldest_5h"] + LONG_WINDOW_S - now) if m["oldest_5h"] else 0
+        m.pop("oldest_60"), m.pop("oldest_5h")
+        m["headers"] = _headers.get(m["model"]) or {}
+        out.append(m)
+    out.sort(key=lambda m: -m["itpm"])
+    return {"now": now, "window_s": WINDOW_S, "long_window_s": LONG_WINDOW_S, "models": out}
+
+
 def recent() -> list[dict]:
     """Последние запросы с токенами (новые сверху) — для отладочной панели."""
     return list(reversed(_recent))

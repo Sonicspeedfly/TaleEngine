@@ -2535,3 +2535,8 @@ input[type="range"] { width: 100%; margin: 2px 0; box-sizing: border-box; }
     gap: 2px; min-width: 0;
   }
 }
+
+/* Живые лимиты (2.33.0) */
+.tele-hud { display: inline-flex; gap: 4px; align-items: center; font-size: var(--fs-100); color: var(--text-secondary);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.tele-hud.warn { color: var(--danger, #e05656); }

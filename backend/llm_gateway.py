@@ -1158,6 +1158,15 @@ async def _stream_once(
         # бессмысленно (файлы, кэш и размышления так не посчитать).
         call_kwargs["stream_options"] = {"include_usage": True}
     response = None
+    # Живые окна лимитов (2.33.0): попытка считается сразу, вход — оценкой до ответа.
+    try:
+        from backend.horae_memory import estimate_content_tokens
+
+        _est = sum(estimate_content_tokens(m.get("content")) for m in call_kwargs["messages"]
+                   if isinstance(m, dict))
+    except Exception:  # noqa: BLE001
+        _est = 0
+    _live = usage_stats.live_begin(kind, call_kwargs.get("model", ""), _est)
     try:
         try:
             response = await litellm.acompletion(**call_kwargs)
@@ -1173,6 +1182,11 @@ async def _stream_once(
             _ask_usage = False
             call_kwargs.pop("stream_options", None)
             response = await litellm.acompletion(**call_kwargs)
+        try:
+            usage_stats.live_headers(call_kwargs.get("model", ""),
+                                     (getattr(response, "_hidden_params", None) or {}).get("additional_headers"))
+        except Exception:  # noqa: BLE001
+            pass
         text = ""
         finish_reason = None
         thought_len = 0
@@ -1209,6 +1223,7 @@ async def _stream_once(
         probe = _FINISH_PROBE.get()
         if probe is not None:
             probe["finish_reason"] = finish_reason
+        usage_stats.live_end(_live, usage, "ok")
         if usage:
             # Видно прямо в отладочной панели: сколько ушло во вход, сколько из
             # него взято из кэша провайдера (дешёвая часть) и сколько сгенерировано.
@@ -1232,6 +1247,8 @@ async def _stream_once(
             raise RuntimeError(msg)
         debug_log.finish(entry, "ok", preview=text[:400])
     except asyncio.CancelledError:
+        if _live.get("status") == "pending":
+            usage_stats.live_end(_live, None, "cancelled")
         # Stop или потолок хода (backend/generation.py). Запись в отладке иначе
         # висела бы «...» навсегда, а незакрытый стрим держал бы соединение с
         # прокси (и генерацию у провайдера) до сборки мусора.
@@ -1242,6 +1259,12 @@ async def _stream_once(
     except Exception as exc:  # noqa: BLE001
         await _close_stream(response)
         msg = str(exc)
+        if _live.get("status") == "pending":
+            usage_stats.live_end(_live, None, "429" if _rate_limited(exc) else "error")
+            try:
+                usage_stats.live_headers(call_kwargs.get("model", ""), getattr(exc, "litellm_response_headers", None))
+            except Exception:  # noqa: BLE001
+                pass
         # Обрыв соединения на БОЛЬШОМ запросе — объясняем по-человечески: голое
         # «Connection error» не говорит, что прокси/провайдер оборвали связь
         # именно во время передачи крупного файла (лимит размера или память).
