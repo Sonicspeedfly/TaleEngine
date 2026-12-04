@@ -393,12 +393,15 @@ def messages_to_history(msgs, att_map: dict | None = None, labels: dict | None =
             text = f"{labels[m.author_id]}: {text}"
         content = None
         if all_atts and m.role == "user":
-            content = history_content(text, all_atts)
+            content = history_content(text, all_atts, msg_id=m.id)
             if content == text and not isinstance(content, list):
                 content = None   # у вложений нет данных — ниже пометка
         if content is None:
             if all_atts:
-                note = " ".join(f"[{_att_label(a)}]" for a in all_atts)
+                from backend.chat_tools import history_id
+
+                note = " ".join(f"[{_att_label(a)}{history_id(m.id, i, a.get('type'))}]"
+                                for i, a in enumerate(all_atts))
                 content = f"{text} {note}".strip() if text else note
             else:
                 content = text

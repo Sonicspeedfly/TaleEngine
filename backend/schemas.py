@@ -79,6 +79,9 @@ class GenerationParams(BaseModel):
     # а в запросе есть вложения (видео/фото/аудио/документ) — форсируем "medium".
     # Gemini местами «ленится» думать над файлами без явного бюджета.
     file_reasoning: bool = True
+    # 2.34.0: модель может сама нарисовать или поправить картинку по ходу
+    # разговора (инструмент chat_generate_or_edit_image, основной аккаунт).
+    image_tool: bool = True
 
 
 class AttachmentIn(BaseModel):

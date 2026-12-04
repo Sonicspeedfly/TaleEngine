@@ -1,0 +1,228 @@
+"""
+Инструменты модели в чате (2.34.0): картинка прямо по ходу разговора.
+
+Раньше «Арт» был отдельной кнопкой: модель его не видела, контекст чата
+доходил только до промпта, картинка ложилась отдельным сообщением, и
+обсудить или поправить её в разговоре было нельзя.
+
+Теперь у модели чата есть инструмент chat_generate_or_edit_image. Модель
+сама решает, когда нарисовать, пишет подробный промпт из контекста, может
+взять референсы — фото из чата, прошлую картинку (для правки «убери шипы»,
+«тот же персонаж»). Картинка:
+  * генерируется моделью картинок ОСНОВНОГО аккаунта (никогда «acc2/…»);
+  * сразу возвращается модели — она видит результат и комментирует его в
+    том же ответе;
+  * сохраняется вложением ответа ассистента (галерея, скачивание), и в
+    следующих ходах модель знает её id для правок.
+
+Ссылки на картинки (reference_media_ids):
+  * «m<сообщение>.<номер>» — картинка-вложение сообщения чата (id видны
+    модели в подписях файлов истории);
+  * «u<номер>» — картинка из текущей реплики пользователя;
+  * «g<номер>» — картинка, сгенерированная в этом же ответе.
+"""
+from __future__ import annotations
+
+import base64
+import contextvars
+import io
+import json
+import logging
+import re
+from dataclasses import dataclass, field
+
+log = logging.getLogger("taleengine.chat_tools")
+
+MAX_ROUNDS = 3              # сколько раз за ответ модель может вызвать инструменты
+MAX_IMAGES_PER_TURN = 4     # платная генерация: не больше картинок за один ответ
+ASPECTS = ("1:1", "16:9", "9:16", "4:3", "3:4", "3:2", "2:3", "21:9")
+SIZES = ("1K", "2K", "4K")
+DEFAULT_IMAGE_MODEL = "gemini-3-pro-image"
+_ID_RE = re.compile(r"^(?:m(\d+)\.(\d+)|u(\d+)|g(\d+))$")
+
+IMAGE_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "chat_generate_or_edit_image",
+        "description": (
+            "Нарисовать картинку или поправить существующую прямо в разговоре. Вызывай, когда "
+            "пользователь просит изображение, арт, кадр, иллюстрацию, правку картинки — или когда "
+            "сцена явно просит показать. Промпт пиши сам, подробно, по контексту разговора "
+            "(внешность, одежда, место, свет, ракурс, стиль). Для правки или единства персонажа "
+            "передай reference_media_ids: id картинок из подписей файлов («m123.0», «u0» — фото "
+            "из текущего сообщения, «g1» — картинка, нарисованная в этом ответе). Результат "
+            "увидишь сразу — опиши его пользователю коротко и по делу, предложи правку при "
+            "необходимости. Не вызывай без нужды: генерация платная."),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "prompt": {"type": "string", "description": "Подробный визуальный промпт (можно по-английски)."},
+                "reference_media_ids": {"type": "array", "items": {"type": "string"},
+                                        "description": "id картинок-референсов для правки или единства персонажа."},
+                "aspect_ratio": {"type": "string", "enum": list(ASPECTS), "description": "Соотношение сторон."},
+                "image_size": {"type": "string", "enum": list(SIZES), "description": "Размер: 1K, 2K или 4K."},
+                "model": {"type": "string", "description": "Модель картинок (по умолчанию — из настроек)."},
+            },
+            "required": ["prompt"],
+        },
+    },
+}
+
+_CTX: contextvars.ContextVar["ToolContext | None"] = contextvars.ContextVar("te_chat_tools", default=None)
+
+
+def current() -> "ToolContext | None":
+    return _CTX.get()
+
+
+def bind(tc: "ToolContext | None"):
+    """Привязать контекст инструментов к ходу: задача хода копирует его при создании."""
+    return _CTX.set(tc)
+
+
+def unbind(token) -> None:
+    _CTX.reset(token)
+
+
+@dataclass
+class ToolContext:
+    session_id: int
+    connection: dict
+    current_images: list = field(default_factory=list)   # data URI картинок текущей реплики
+    calls: list = field(default_factory=list)            # вызовы последнего раунда
+    images: list = field(default_factory=list)           # нарисованное в этом ответе
+    cache: dict = field(default_factory=dict)            # повтор хода не платит дважды
+
+    def specs(self) -> list[dict]:
+        return [IMAGE_TOOL]
+
+    async def run(self, calls: list[dict]) -> list[dict]:
+        """Выполнить вызовы: сообщения assistant(tool_calls) + tool + user с картинками."""
+        tool_calls = []
+        for c in calls:
+            tc = {"id": c["id"], "type": "function",
+                  "function": {"name": c["name"], "arguments": c.get("arguments") or "{}"}}
+            if c.get("provider_specific_fields"):
+                tc["provider_specific_fields"] = c["provider_specific_fields"]
+            tool_calls.append(tc)
+        out: list[dict] = [{"role": "assistant", "content": "", "tool_calls": tool_calls}]
+        shown: list = []
+        for c in calls:
+            res = await self._exec(c)
+            out.append({"role": "tool", "tool_call_id": c["id"], "content": json.dumps(res["result"], ensure_ascii=False)})
+            if res.get("image"):
+                r = res["result"]
+                shown += [{"type": "text", "text": (
+                    f"[Результат chat_generate_or_edit_image: картинка #{r['image_id']} ({r.get('aspect_ratio')}, "
+                    f"{r.get('size') or '?'}), она уже показана пользователю в твоём ответе. Посмотри на неё и "
+                    "коротко скажи, что получилось; если не совпало с замыслом — предложи правку.]")},
+                    {"type": "image_url", "image_url": {"url": res["image"], "format": res.get("mime") or "image/png"}}]
+        if shown:
+            out.append({"role": "user", "content": shown})
+        return out
+
+    async def _exec(self, call: dict) -> dict:
+        name = call.get("name")
+        key = f"{name}|{call.get('arguments')}"
+        if key in self.cache:
+            return self.cache[key]
+        try:
+            args = json.loads(call.get("arguments") or "{}")
+            if not isinstance(args, dict):
+                raise ValueError("аргументы — не объект")
+        except Exception as exc:  # noqa: BLE001
+            return {"result": {"ok": False, "error": f"Не разобрал аргументы: {exc}"}}
+        if name != "chat_generate_or_edit_image":
+            return {"result": {"ok": False, "error": f"Нет такого инструмента: {name}"}}
+        if len(self.images) >= MAX_IMAGES_PER_TURN:
+            return {"result": {"ok": False, "error": f"Лимит: не больше {MAX_IMAGES_PER_TURN} картинок за ответ."}}
+        res = await self._image(args)
+        self.cache[key] = res
+        return res
+
+    async def _image(self, args: dict) -> dict:
+        from backend import llm_gateway
+
+        prompt = str(args.get("prompt") or "").strip()
+        if not prompt:
+            return {"result": {"ok": False, "error": "Пустой prompt"}}
+        aspect = args.get("aspect_ratio") if args.get("aspect_ratio") in ASPECTS else "1:1"
+        size = args.get("image_size") if args.get("image_size") in SIZES else "1K"
+        model = pick_model(args.get("model"), self.connection)
+        try:
+            refs = await self._refs(args.get("reference_media_ids") or [])
+            data = await llm_gateway.generate_image_tool(prompt, refs, aspect, size, model, self.connection)
+        except Exception as exc:  # noqa: BLE001 — модель узнает причину и скажет человеку
+            log.info("Картинка в чате не вышла: %s", exc)
+            return {"result": {"ok": False, "error": str(exc)[:400]}}
+        mime = data.split(";", 1)[0][5:] if data.startswith("data:") else "image/png"
+        w, h = image_dims(data)
+        gid = f"g{len(self.images) + 1}"
+        self.images.append({"data": data, "mime": mime, "name": f"Картинка {len(self.images) + 1}.png",
+                            "prompt": prompt, "aspect_ratio": aspect, "model": model, "w": w, "h": h})
+        return {"result": {"ok": True, "image_id": gid, "model": model, "aspect_ratio": aspect,
+                           "size": f"{w}x{h}" if w else "", "references": len(refs)},
+                "image": data, "mime": mime}
+
+    async def _refs(self, ids) -> list[str]:
+        from backend import models
+        from backend.attachments import attachment_data
+        from backend.database import AsyncSessionLocal
+
+        out: list[str] = []
+        for rid in [str(i).strip().lstrip("#") for i in ids][:4]:
+            m = _ID_RE.match(rid)
+            if not m:
+                raise ValueError(f"Непонятный id картинки «{rid}» (нужно m123.0, u0 или g1)")
+            if m.group(4):
+                n = int(m.group(4)) - 1
+                if not 0 <= n < len(self.images):
+                    raise ValueError(f"В этом ответе нет картинки {rid}")
+                out.append(self.images[n]["data"])
+            elif m.group(3):
+                n = int(m.group(3))
+                if not 0 <= n < len(self.current_images):
+                    raise ValueError(f"В текущем сообщении нет картинки {rid}")
+                out.append(self.current_images[n])
+            else:
+                mid, idx = int(m.group(1)), int(m.group(2))
+                async with AsyncSessionLocal() as db:
+                    msg = await db.get(models.Message, mid)
+                    if msg is None or msg.session_id != self.session_id:
+                        raise ValueError(f"Картинки {rid} в этом чате нет")
+                    atts = msg.attachments or []
+                    if not (0 <= idx < len(atts)) or (atts[idx] or {}).get("type") != "image":
+                        raise ValueError(f"{rid} — не картинка")
+                    data = await attachment_data(db, atts[idx], owner=mid)
+                if not data:
+                    raise ValueError(f"Данные картинки {rid} не найдены")
+                if not data.startswith("data:"):
+                    data = f"data:{atts[idx].get('mime') or 'image/png'};base64,{data}"
+                out.append(data)
+        return out
+
+
+def pick_model(requested, connection: dict | None) -> str:
+    """Модель картинок: названная моделью (если это модель картинок) или из настроек."""
+    from backend.media_vault import assert_primary
+
+    req = str(requested or "").strip()
+    if req and ("image" in req or "banana" in req or "imagen" in req) and not re.match(r"^acc\d+/", req):
+        return assert_primary(req)
+    return assert_primary(str((connection or {}).get("image_model") or DEFAULT_IMAGE_MODEL).strip())
+
+
+def image_dims(data: str) -> tuple[int, int]:
+    try:
+        from PIL import Image
+
+        raw = base64.b64decode(data.split(",", 1)[1] if "," in data else data)
+        with Image.open(io.BytesIO(raw)) as im:
+            return im.size
+    except Exception:  # noqa: BLE001
+        return 0, 0
+
+
+def history_id(message_id, idx: int, kind: str) -> str:
+    """Подпись id картинки для истории («· id=m123.0») — по ней модель берёт референс."""
+    return f" · id=m{message_id}.{idx}" if kind == "image" and message_id else ""

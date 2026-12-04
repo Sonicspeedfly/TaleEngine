@@ -275,7 +275,7 @@ def placeholder(meta: dict, *, priority: int = 0) -> dict | None:
     return {"type": "text", "text": NOTE_PENDING, MARK: te}
 
 
-def history_content(text: str, metas, *, current: bool = False, priority: int = 0):
+def history_content(text: str, metas, *, current: bool = False, priority: int = 0, msg_id=None):
     """
     Контент реплики пользователя из истории: текст, подписи файлов и заготовки.
     Та же разметка, что у llm_gateway.build_user_content (подпись с именем
@@ -288,8 +288,17 @@ def history_content(text: str, metas, *, current: bool = False, priority: int = 
     # Файлы Media Vault (2.32.0): на ответе на ЭТУ реплику — ссылкой gs://, в
     # следующих ходах — коротким тегом, а не тем же большим файлом снова.
     vault = [m for m in metas if media_vault.is_vault(m)]
-    items = [ph for ph in (placeholder(meta, priority=priority) for meta in metas
-                           if not media_vault.is_vault(meta)) if ph]
+    from backend.chat_tools import history_id
+
+    items = []
+    for i, meta in enumerate(metas):
+        if media_vault.is_vault(meta):
+            continue
+        ph = placeholder(meta, priority=priority)
+        if ph:
+            # id картинки для инструмента чата («m123.0», 2.34.0) — в подписи.
+            ph[MARK]["hid"] = history_id(msg_id, i, ph[MARK]["kind"])
+            items.append(ph)
     media = [ph[MARK]["kind"] for ph in items if ph[MARK]["kind"] in ("image", "video", "audio")]
     if current:
         media += [m.get("type") for m in vault if m.get("uri")]
@@ -311,7 +320,7 @@ def history_content(text: str, metas, *, current: bool = False, priority: int = 
             label += f": «{te['name']}»"
         # У документов подпись тоже есть: не уйдёт документ целиком — модель
         # всё равно знает его имя.
-        label += f" — {_KIND_RU.get(te['kind'], 'документ')}]"
+        label += f" — {_KIND_RU.get(te['kind'], 'документ')}{te.pop('hid', '')}]"
         blocks.append({"type": "text", "text": label})
         blocks.append(ph)
     for meta in vault:
