@@ -109,14 +109,14 @@ async def test_refs_resolve_and_errors():
         await tc._refs(["g5"])
 
 
-def test_pick_model_primary_only():
-    from backend.media_vault import VaultError
-
-    assert chat_tools.pick_model("acc2/gemini-3-pro-image", {"image_model": "nano"}) == "nano"
+def test_pick_model_any_account_by_routing():
+    """2.41.0: аккаунт выбирается в «Маршрутизации задач», запретов по именам нет."""
+    assert chat_tools.pick_model("other/gemini-3-pro-image", {"image_model": "nano"}) == "other/gemini-3-pro-image"
     assert chat_tools.pick_model("gemini-2.5-flash-image", {}) == "gemini-2.5-flash-image"
     assert chat_tools.pick_model("", {}) == chat_tools.DEFAULT_IMAGE_MODEL
-    with pytest.raises(VaultError):
-        chat_tools.pick_model("", {"image_model": "acc2/x-image"})
+    assert chat_tools.pick_model("", {"image_model": "other/x-image"}) == "other/x-image"
+    routed = {"image_model": "nano", "routing": {"image_model": "work/gemini-3-pro-image"}}
+    assert chat_tools.pick_model("", routed) == "work/gemini-3-pro-image"
 
 
 class FailSecond(FakeLLM):
@@ -191,11 +191,13 @@ async def test_new_attempt_reuses_paid_image():
     assert len(calls) == 1 and len(tc.images) == 1
 
 
-def test_any_account_prefix_is_refused():
-    from backend.media_vault import VaultError
+def test_image_route_uses_model_name_as_is():
+    """Имя модели уходит в прокси ровно таким: префикс — свой аккаунт, без префикса — основной."""
+    from backend import llm_gateway
 
-    conn = {"accounts": [{"name": "Основной", "prefix": ""}, {"name": "Работа", "prefix": "work/"}],
-            "image_model": "nano-banana"}
-    assert chat_tools.pick_model("work/gemini-3-pro-image", conn) == "nano-banana"
-    with pytest.raises(VaultError):
-        chat_tools.pick_model("", {**conn, "image_model": "work/gemini-3-pro-image"})
+    conn = {"use_proxy": True, "base_url": "http://p:4000", "accounts": [{"name": "Основной", "prefix": ""},
+            {"name": "Работа", "prefix": "work/"}], "active_account": 1}
+    assert llm_gateway._route_kwargs(llm_gateway.explicit_route(conn, "x"), "gemini-image")["model"] == \
+        "litellm_proxy/gemini-image"
+    assert llm_gateway._route_kwargs(llm_gateway.explicit_route(conn, "x"), "work/gemini-image")["model"] == \
+        "litellm_proxy/work/gemini-image"

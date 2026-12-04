@@ -24,9 +24,40 @@ SETTINGS_KEY = "studio_voice"
 API = "https://api.elevenlabs.io/v1"
 # Eleven v4 (сентябрь 2026) — новая архитектура: точнее следует тегам, держит
 # голос персонажа, звуковые эффекты прямо в тексте; turbo — то же с ~100 мс.
-MODELS = ("eleven_v4", "eleven_v4_turbo", "eleven_v3", "eleven_multilingual_v2", "eleven_flash_v2_5")
+MODELS = ("eleven_v4", "eleven_v4_turbo", "eleven_v3", "eleven_flash_v2_5", "eleven_multilingual_v2")
 TAG_MODELS = {"eleven_v4", "eleven_v4_turbo", "eleven_v3"}   # понимают аудио-теги
 DEFAULT_MODEL = "eleven_v4"
+_MODEL_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]{2,60}$")
+
+
+def valid_model(m) -> bool:
+    """Модель из списка или своя (ID новой модели ElevenLabs, 2.41.0)."""
+    return isinstance(m, str) and bool(_MODEL_RE.fullmatch(m.strip()))
+
+
+def family(model: str) -> str:
+    """v4 (eleven_v4*), v3 или v2 (multilingual_v2, flash/turbo v2.5 и прочие)."""
+    m = (model or "").strip()
+    if m.startswith("eleven_v4"):
+        return "v4"
+    if m.startswith("eleven_v3"):
+        return "v3"
+    return "v2"
+
+
+def tags_ok(model: str) -> bool:
+    """Понимает ли модель аудио-теги в квадратных скобках (v4 и v3)."""
+    return family(model) in ("v4", "v3")
+
+
+def char_limit(model: str) -> int:
+    """Символов на один запрос: v4 — 10 000 (одним вызовом), v3 — до 5 000, v2 — до 10 000."""
+    f = family(model)
+    if f == "v4":
+        return 10000
+    if f == "v3":
+        return 4800
+    return 9500
 DEFAULT = {"keys": [], "active": 0, "voices": [], "model": DEFAULT_MODEL}
 
 TAGS_HELP_V4 = (
@@ -54,7 +85,7 @@ async def load(db) -> dict:
     out = {**DEFAULT, **{k: raw[k] for k in DEFAULT if k in raw}}
     out["keys"] = [k for k in out["keys"] if isinstance(k, dict) and k.get("key")]
     out["voices"] = [v for v in out["voices"] if isinstance(v, dict) and v.get("voice_id")]
-    if out["model"] not in MODELS:
+    if not valid_model(out["model"]):
         out["model"] = DEFAULT_MODEL
     return out
 
@@ -93,7 +124,7 @@ async def save(db, data: dict) -> dict:
             voices.append({"name": str(v.get("name") or "")[:80], "voice_id": str(v["voice_id"]).strip()[:80],
                            "description": str(v.get("description") or "")[:400]})
     cfg = {"keys": keys, "active": active if 0 <= active < len(keys) else 0, "voices": voices[:50],
-           "model": data.get("model") if data.get("model") in MODELS else DEFAULT_MODEL}
+           "model": data.get("model").strip() if valid_model(data.get("model")) else DEFAULT_MODEL}
     row = await db.get(AppSetting, SETTINGS_KEY)
     if row is None:
         db.add(AppSetting(key=SETTINGS_KEY, value=cfg))
@@ -127,13 +158,17 @@ async def list_remote(cfg: dict) -> list[dict]:
             for v in r.json().get("voices") or []]
 
 
-# Громкость (2.40.0): ElevenLabs отдаёт тихий звук — всё, что он озвучил,
-# нормализуем ffmpeg'ом (EBU R128 loudnorm) к громкости уровня стримингов:
-# -14 LUFS, пики не выше -1 dBTP. Нет ffmpeg или сбой — исходный файл.
-LOUD_I, LOUD_TP, LOUD_LRA = -14, -1.0, 11
+# Мастеринг голоса (2.41.0): ElevenLabs отдаёт тихий и «скачущий» звук — всё,
+# что он озвучил, проходит цепочку ffmpeg: срез гула ниже 75 Гц, мягкая
+# компрессия пиков, выравнивание громкости по фразам (dynaudnorm) и итоговая
+# громкость EBU R128 −16 LUFS, пики не выше −1.5 dBTP. Нет ffmpeg — исходник.
+MASTER_CHAIN = ("highpass=f=75,"
+                "acompressor=threshold=-20dB:ratio=3.5:attack=12:release=200:makeup=3,"
+                "dynaudnorm=f=150:g=13:p=0.92,"
+                "loudnorm=I=-16:TP=-1.5:LRA=7")
 
 
-async def louder(mp3: bytes) -> bytes:
+async def master(mp3: bytes) -> bytes:
     import asyncio
     import shutil
 
@@ -142,7 +177,7 @@ async def louder(mp3: bytes) -> bytes:
         return mp3
     proc = await asyncio.create_subprocess_exec(
         ff, "-hide_banner", "-loglevel", "error", "-i", "pipe:0",
-        "-af", f"loudnorm=I={LOUD_I}:TP={LOUD_TP}:LRA={LOUD_LRA}", "-ar", "44100",
+        "-af", MASTER_CHAIN, "-ar", "44100",
         "-c:a", "libmp3lame", "-b:a", "128k", "-f", "mp3", "pipe:1",
         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
     try:
@@ -156,9 +191,12 @@ async def louder(mp3: bytes) -> bytes:
             proc.kill()
         raise
     if proc.returncode != 0 or not out:
-        log.info("Громкость озвучки не поднялась: %s", (err or b"").decode(errors="replace")[-300:])
+        log.info("Мастеринг озвучки не удался: %s", (err or b"").decode(errors="replace")[-300:])
         return mp3
     return out
+
+
+louder = master   # прежнее имя (2.40.0)
 
 
 def tool_spec(voices: list[dict], model: str = DEFAULT_MODEL) -> dict:
@@ -167,7 +205,7 @@ def tool_spec(voices: list[dict], model: str = DEFAULT_MODEL) -> dict:
     return {"type": "function", "function": {
         "name": "tts_speak",
         "description": ("Озвучить реплику голосом ElevenLabs (лучшая выразительность). Голоса: " + roster + ". "
-                        + (TAGS_HELP_V4 if model.startswith("eleven_v4") else TAGS_HELP if model in TAG_MODELS else
+                        + (TAGS_HELP_V4 if family(model) == "v4" else TAGS_HELP if tags_ok(model) else
                            f"Модель {model} аудио-тегов не понимает — эмоцию передавай словами и пунктуацией.")
                         + " Результат — mp3 в Vault для монтажа (media_id) и в ответе."),
         "parameters": {"type": "object", "properties": {
@@ -180,8 +218,6 @@ def tool_spec(voices: list[dict], model: str = DEFAULT_MODEL) -> dict:
 
 async def speak(tc, args: dict, cfg: dict) -> dict:
     """Реплика → mp3 в Vault чата (через studio.save_output)."""
-    import httpx
-
     from backend import media_vault, studio
 
     key = active_key(cfg)
@@ -192,26 +228,25 @@ async def speak(tc, args: dict, cfg: dict) -> dict:
     voice_id = voice["voice_id"] if voice else want
     if not re.fullmatch(r"[A-Za-z0-9]{8,64}", voice_id or ""):
         raise media_vault.VaultError(f"Нет голоса «{want}» — выбери из списка или передай voice_id")
-    text = str(args.get("text") or "").strip()[:5000]
+    text = str(args.get("text") or "").strip()[:20000]
     if not text:
         raise media_vault.VaultError("Пустой текст")
+    from backend import speech
+
     model = cfg.get("model") or DEFAULT_MODEL
-    if model not in TAG_MODELS:   # теги старые модели прочитали бы вслух
-        text = re.sub(r"\[[a-z][a-z ]{1,30}\]\s*", "", text).strip() or text
-    body = {"text": text, "model_id": model}
+    if not tags_ok(model):   # теги старые модели прочитали бы вслух
+        text = re.sub(r"\[[a-zA-Z][^\]\n]{0,60}\]\s*", "", text).strip() or text
+    cv = speech.char_voice({"voice_id": voice_id})
     if args.get("stability") is not None:
-        try:
-            body["voice_settings"] = {"stability": max(0.0, min(1.0, float(args["stability"])))}
-        except (TypeError, ValueError):
-            pass
-    async with httpx.AsyncClient(timeout=180) as client:
-        r = await client.post(f"{API}/text-to-speech/{voice_id}?output_format=mp3_44100_128", json=body,
-                              headers={"xi-api-key": key, "accept": "audio/mpeg"})
-    if r.status_code >= 300:
-        raise media_vault.VaultError(f"ElevenLabs ({r.status_code}): {r.text[:300]}")
+        cv["voice_settings"]["stability"] = speech._num(args["stability"], cv["voice_settings"]["stability"])
+    try:   # тот же запрос, что у озвучки реплик: поля под модель, мастеринг ffmpeg
+        audio = await speech.synth(key, voice_id, speech.normalize_for_tts(text, cv["language_code"]), model, cv)
+    except speech.SpeechError as exc:
+        raise media_vault.VaultError(str(exc))
     tmp = os.path.join(media_vault.media_dir(), "tmp", f"tts-{uuid.uuid4().hex[:10]}.mp3")
     with open(tmp, "wb") as fh:
-        fh.write(await louder(r.content))
+        fh.write(audio)
+    body = {"model_id": model}
     name = studio._safe(args.get("name") or (voice.get("name") if voice else "Озвучка"), ".mp3")
     out = await studio.save_output(tc, tmp, name, "audio", "audio/mpeg")
     return {"result": {"ok": True, "voice": voice.get("name") if voice else voice_id, "model": body["model_id"],

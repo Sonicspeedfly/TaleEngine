@@ -267,6 +267,9 @@ class ConnectionSettings(BaseModel):
     # Аккаунты Google на прокси и активный (2.25.0). None — не менять.
     accounts: Optional[list[dict[str, Any]]] = None
     active_account: Optional[int] = None
+    # 2.41.0: маршрутизация задач по моделям/аккаунтам и Chrome для PDF. None — не менять.
+    routing: Optional[dict[str, Any]] = None
+    pdf_chrome: Optional[str] = None
 
 
 # ----- Персоны пользователя -----

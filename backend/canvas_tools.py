@@ -9,7 +9,7 @@
 
 Всё — строго основной аккаунт: картинки — chat_tools.pick_model (без префикса
 аккаунта), черновики разделов — быстрая модель основного аккаунта
-(speech._primary_connection). Изменения документа сразу уходят во вкладку
+(«Подключение» → «Маршрутизация задач»). Изменения документа сразу уходят во вкладку
 пользователя событием шины {"type": "canvas"} — панель обновляется на глазах.
 """
 from __future__ import annotations
@@ -71,7 +71,7 @@ SPECS = [
             "required": ["document_id", "target_selector_or_heading", "new_content"]}}},
     {"type": "function", "function": {
         "name": "canvas_insert_visual",
-        "description": ("Нарисовать иллюстрацию (модель картинок основного аккаунта) и вставить её в документ "
+        "description": ("Нарисовать иллюстрацию (модель картинок из «Маршрутизации задач») и вставить её в документ "
                         "оформленной фигурой с подписью — в конец раздела target_location («start»/«end» тоже "
                         "можно). Платно: не больше " + str(MAX_VISUALS_PER_TURN) + " за ответ. prompt — подробное "
                         "описание картинки по-английски."),
@@ -296,14 +296,13 @@ async def _draft(tc, args: dict) -> dict:
     from backend.database import AsyncSessionLocal
     from backend.media_vault import VaultError
     from backend.schemas import GenerationParams
-    from backend.speech import _primary_connection
 
     outline_in = [s for s in (args.get("sections_outline") or []) if isinstance(s, dict) and str(s.get("heading") or "").strip()]
     if not outline_in:
         raise VaultError("Пустой sections_outline")
     dropped = max(0, len(outline_in) - MAX_DRAFT_SECTIONS)
     outline_in = outline_in[:MAX_DRAFT_SECTIONS]
-    conn, model = _primary_connection(tc.connection)
+    conn, model = llm_gateway.route_role(tc.connection, "draft_model", tc.chat_model, fast_default=True)
     if not model:
         raise VaultError("Не настроена модель для черновиков (быстрая модель в «Подключении»)")
     async with AsyncSessionLocal() as db:

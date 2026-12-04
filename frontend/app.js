@@ -542,6 +542,9 @@ createApp({
       ctxStats: null,          // отчёт инспектора: веса блоков, обрезка, память
       liveUsage: null,
       ttsBusy: {},             // 2.39.0: id сообщения → озвучивается
+      voiceLangs: [["ru", "русский"], ["auto", "авто"], ["en", "английский"], ["uk", "украинский"], ["de", "немецкий"],
+        ["fr", "французский"], ["es", "испанский"], ["it", "итальянский"], ["pl", "польский"], ["ja", "японский"],
+        ["zh", "китайский"], ["ko", "корейский"], ["kk", "казахский"], ["be", "белорусский"]],
       ttsPlay: {},             // id сообщения → «нажали 🔊» (плеер стартует)
       elVoices: null,          // голоса аккаунта ElevenLabs для вкладки «Персонаж»
       elVoicesErr: "",
@@ -549,6 +552,18 @@ createApp({
       voiceSearch: "",
       voiceTest: { busy: false, audio: "", script: "" },         // 2.33.0: живые окна лимитов (60 с / 5 ч) по моделям
       voiceCfg: null,          // 2.37.0: озвучка ElevenLabs (ключи — только «…ab12»)
+      vaultCfg: null,          // 2.41.0: хранилище Media Vault (ключ сервисного аккаунта не приходит)
+      vaultJson: "",
+      vaultClearJson: false,
+      modelsLoading: false,
+      routingRoles: [
+        { key: "studio_model", label: "🧠 Мозг и аналитика Studio (чтение медиа, таймкоды, планирование)", ph: "@chat — текущая модель чата" },
+        { key: "veo_model", label: "🎬 Генерация видео (Veo)", ph: "veo-3.1-fast-generate-001" },
+        { key: "image_model", label: "🎨 Картинки и правка (чат + Canvas)", ph: "модель артов из настроек выше" },
+        { key: "music_model", label: "🎵 Музыка (Lyria)", ph: "lyria-002" },
+        { key: "voice_director_model", label: "🎙 Режиссура озвучки (разметка перед ElevenLabs)", ph: "быстрая модель (или @chat)" },
+        { key: "draft_model", label: "📄 Черновики разделов документов", ph: "быстрая модель (или @chat)" },
+      ],
       remoteVoices: [],
       ctxBusy: false,
       inspectorOpen: false,
@@ -7325,6 +7340,44 @@ createApp({
       this.connStatus = "Сохранено";
       this.connOk = true;
     },
+    // ---------- Маршрутизация задач и Media Vault (2.41.0) ----------
+    secondPrefix() {
+      const a = (this.connection && this.connection.accounts || []).find((x) => x.prefix);
+      return a ? a.prefix : "";
+    },
+    routingModels() {
+      const base = [...new Set([...(this.models || []), "veo-3.1-fast-generate-001", "veo-3.1-generate-001",
+        "veo-3.1-lite-generate-001", "lyria-002", "gemini-3-pro-image", "gemini-2.5-flash-image"])];
+      const out = ["@chat", ...base];
+      for (const a of (this.connection && this.connection.accounts) || []) {
+        if (a.prefix) base.forEach((m) => { if (!m.includes("/")) out.push(a.prefix + m); });
+      }
+      return out;
+    },
+    async refreshModels() {
+      this.modelsLoading = true;
+      try {
+        const r = await this.api("/models");
+        if (r.ok) { this.models = r.models; this.showToast("Моделей в прокси: " + r.models.length); }
+        else this.showToast("Список моделей не загрузился: " + r.error);
+      } catch (e) { this.showToast("Список моделей не загрузился: " + e.message); }
+      finally { this.modelsLoading = false; }
+    },
+    async loadVaultCfg() {
+      try { this.vaultCfg = await this.api("/admin/vault"); } catch (e) { this.showToast("Vault: " + e.message); }
+    },
+    async saveVaultCfg() {
+      const c = this.vaultCfg;
+      if (!c) return;
+      try {
+        this.vaultCfg = await this.api("/admin/vault", { method: "PUT", body: JSON.stringify({
+          bucket: c.bucket, owner_prefix: c.owner_prefix, creds_path: c.creds_path, delivery: c.delivery,
+          public_url: c.public_url, link_ttl: c.link_ttl, creds_json: this.vaultJson || "",
+          clear_creds_json: !!this.vaultClearJson }) });
+        this.vaultJson = ""; this.vaultClearJson = false;
+        this.showToast("Vault сохранён — действует сразу");
+      } catch (e) { this.showToast("Vault не сохранён: " + e.message); }
+    },
     // ---------- Голос персонажа: озвучка реплик (2.39.0) ----------
     // Озвучка сообщения, если она про текущий текст (после свайпа/правки — нет).
     ttsOf(m) {
@@ -7367,9 +7420,20 @@ createApp({
     charVoice() {
       const c = this.charEdit;
       if (!c) return null;
-      if (!c.voice) c.voice = { voice_id: "", voice_name: "", voice_description: "", directing_enabled: true,
-        voice_settings: { stability: 0.38, similarity_boost: 0.8, style: 0.3, use_speaker_boost: true } };
-      return c.voice;
+      if (!c.voice) c.voice = { voice_id: "", voice_name: "", voice_description: "", library_labels: "",
+        directing_enabled: true, voice_actions: true, language_code: "ru", apply_text_normalization: "auto",
+        voice_settings: { stability: 0.5, similarity_boost: 0.75, style: 0, use_speaker_boost: true, clone_strength: 0 } };
+      const v = c.voice;
+      if (v.voice_settings && v.voice_settings.clone_strength == null) v.voice_settings.clone_strength = 0;
+      return v;
+    },
+    // Модель озвучки из «Подключения» и её семейство: v4 / v3 / v2 (2.41.0).
+    elModelNow() {
+      return this.elModel || (this.voiceCfg && this.voiceCfg.model) || "eleven_v4";
+    },
+    elFamily() {
+      const m = this.elModelNow();
+      return m.startsWith("eleven_v4") ? "v4" : m.startsWith("eleven_v3") ? "v3" : "v2";
     },
     async ensureVoices(force = false) {
       if (this.elVoices && !force) return;
@@ -7393,7 +7457,9 @@ createApp({
       const found = (this.elVoices || []).find((x) => x.voice_id === id);
       v.voice_id = id;
       v.voice_name = found ? found.name || "" : "";
-      if (found && !v.voice_description && found.description) v.voice_description = found.description;
+      // Метки библиотеки («gender: female…») — отдельно, только для справки: свою
+      // актёрскую задачу персонажа по-русски импорт голоса не перезаписывает.
+      v.library_labels = found ? (found.description || "") : "";
       this.saveCharacter();
     },
     manualVoiceId() {
@@ -7434,7 +7500,7 @@ createApp({
     },
     voiceModelLabel(m) {
       return ({
-        eleven_v4: "Eleven v4 — самая выразительная (теги, звуки, режиссура)",
+        eleven_v4: "Eleven v4 — самая выразительная (теги, звуки, до 10 000 символов за раз)",
         eleven_v4_turbo: "Eleven v4 Turbo — почти как v4, но быстрее",
         eleven_v3: "Eleven v3 — прошлое поколение (теги)",
         eleven_multilingual_v2: "Multilingual v2 — без тегов",
@@ -8962,6 +9028,9 @@ createApp({
         return;
       }
       if (tab === "connection" && !this.voiceCfg) this.loadVoiceCfg(true);
+      if (tab === "connection" && !this.vaultCfg && this.isAdmin) this.loadVaultCfg();
+      if (tab === "connection" && this.connection && !this.connection.routing) this.connection.routing = {};
+      if (tab === "character" && !this.elVoices) this.ensureVoices().catch(() => {});
       if (tab === "memory") {
         this.loadMemStatus();
         this.loadCtxStats();
@@ -10597,7 +10666,15 @@ createApp({
             </div>
             <div class="row"><button @click="voiceCfg.keys.push({ name: 'Ключ ' + (voiceCfg.keys.length + 1), key: '' })">+ Ключ</button></div>
             <label>Модель озвучки
-              <select v-model="voiceCfg.model"><option v-for="m in voiceCfg.models" :key="m" :value="m">{{ voiceModelLabel(m) }}</option></select></label>
+              <select :value="voiceCfg.models.includes(voiceCfg.model) ? voiceCfg.model : '__custom'"
+                      @change="voiceCfg.model = $event.target.value === '__custom' ? '' : $event.target.value">
+                <option v-for="m in voiceCfg.models" :key="m" :value="m">{{ voiceModelLabel(m) }}</option>
+                <option value="__custom">Своя модель (ID)…</option>
+              </select></label>
+            <input v-if="!voiceCfg.models.includes(voiceCfg.model)" v-model.trim="voiceCfg.model"
+                   placeholder="ID модели ElevenLabs, например eleven_v4_preview" aria-label="Своя модель озвучки" />
+            <p class="field-hint">Готовый голос любой модели проходит мастеринг ffmpeg: срез гула, мягкая компрессия,
+              выравнивание громкости по фразам, итог −16 LUFS.</p>
             <h4>Голоса</h4>
             <div v-for="(v, i) in voiceCfg.voices" :key="'vv' + i" class="voice-row">
               <input v-model="v.name" placeholder="Кто (Джеми, рассказчик…)" :aria-label="'Кто говорит, голос ' + (i + 1)" />
@@ -10614,6 +10691,58 @@ createApp({
             <p v-if="remoteVoices.length" class="muted gcp-small">Загружено голосов: {{ remoteVoices.length }} — выбирайте в поле voice_id.</p>
           </div>
           <div v-else class="row"><button @click="loadVoiceCfg">Открыть настройки озвучки</button></div>
+          <div class="hr"></div>
+          <!-- 2.41.0: какая модель (и аккаунт — префиксом в имени) делает каждую работу.
+               Сохраняется в базе и действует со следующего запроса — без перезапуска. -->
+          <h3>🧭 Маршрутизация задач</h3>
+          <p class="muted">Имя модели — как в прокси. С префиксом аккаунта (например <code>{{ secondPrefix() || 'префикс/' }}veo-3.1-fast-generate-001</code>)
+            работа идёт на тот аккаунт, без префикса — на основной (первый). <code>@chat</code> — текущая модель чата
+            (на активном аккаунте). Пусто — по умолчанию. Можно вписать любую модель, даже если прокси её не показывает.</p>
+          <div class="row" style="gap:6px; flex-wrap:wrap; margin-bottom:6px">
+            <button @click="refreshModels" :disabled="modelsLoading">{{ modelsLoading ? '⏳ Загружаю…' : '🔄 Обновить список моделей' }}</button>
+            <span v-if="models.length" class="muted gcp-small">моделей в прокси: {{ models.length }}</span>
+          </div>
+          <datalist id="routing-models"><option v-for="m in routingModels()" :key="m" :value="m"></option></datalist>
+          <template v-if="connection.routing">
+            <label v-for="r in routingRoles" :key="r.key">{{ r.label }}
+              <input v-model.trim="connection.routing[r.key]" list="routing-models" :placeholder="r.ph" @change="saveConnection"
+                     :aria-label="r.label" /></label>
+          </template>
+          <p class="field-hint">Лимит секунд Veo на один ответ — «Генерация» → «Veo Studio».</p>
+          <label>Chrome / Chromium для печати PDF (пусто — найти самому)
+            <input v-model.trim="connection.pdf_chrome" placeholder="/usr/bin/chromium" @change="saveConnection" /></label>
+          <div class="hr"></div>
+          <!-- 2.41.0: хранилище Media Vault и как модели получают файлы. -->
+          <h3>🗄 Media Vault (видео и длинное аудио)</h3>
+          <div v-if="vaultCfg">
+            <p class="muted">Файлы Vault загружаются в один бакет. Модели аккаунта-владельца читают их по <code>gs://</code>,
+              моделям других аккаунтов в режиме «авто» уходит временная подписанная https-ссылка (и повтор ссылкой,
+              если Google ответил 403).</p>
+            <label>Бакет <input v-model.trim="vaultCfg.bucket" placeholder="имя бакета (без gs://)" /></label>
+            <label>Чей это бакет (аккаунт)
+              <select v-model="vaultCfg.owner_prefix">
+                <option v-for="a in (connection.accounts || [])" :key="'vo' + a.prefix" :value="a.prefix">{{ a.name }}{{ a.prefix ? ' (' + a.prefix + ')' : '' }}</option>
+              </select></label>
+            <label>Вход Google для бакета — путь к файлу (вход gcloud или ключ сервисного аккаунта; пусто — вход сервера)
+              <input v-model.trim="vaultCfg.creds_path" placeholder="/root/.config/gcloud/application_default_credentials.json" /></label>
+            <label>…или вставьте ключ сервисного аккаунта (JSON)
+              <textarea v-model="vaultJson" rows="3" spellcheck="false" autocomplete="off"
+                        :placeholder="vaultCfg.creds_json_set ? 'Ключ сохранён (' + (vaultCfg.service_account || 'сервисный аккаунт') + '). Пусто — оставить.' : '{ &quot;type&quot;: &quot;service_account&quot;, … }'"></textarea></label>
+            <label v-if="vaultCfg.creds_json_set" class="check"><input type="checkbox" v-model="vaultClearJson" /> Удалить сохранённый ключ</label>
+            <label>Как модели получают файлы
+              <select v-model="vaultCfg.delivery">
+                <option value="auto">Авто — gs:// своим, подписанная ссылка — моделям других аккаунтов</option>
+                <option value="gs">Всегда gs://</option>
+                <option value="signed">Всегда подписанная https-ссылка</option>
+              </select></label>
+            <label>Публичный адрес TaleEngine (для ссылок без ключа сервисного аккаунта)
+              <input v-model.trim="vaultCfg.public_url" placeholder="https://chat.example.com" /></label>
+            <label>Срок ссылки, секунд <input type="number" min="300" max="604800" step="300" v-model.number="vaultCfg.link_ttl" /></label>
+            <p class="field-hint">Подпись ссылок: {{ vaultCfg.signing === 'gcs' ? 'GCS (ключ сервисного аккаунта ' + vaultCfg.service_account + ')'
+              : vaultCfg.signing === 'link' ? 'ссылка TaleEngine через публичный адрес' : 'нечем — модели других аккаунтов получат только gs://' }}</p>
+            <div class="row"><button class="btn-primary" @click="saveVaultCfg">Сохранить Vault</button></div>
+          </div>
+          <div v-else class="row"><button @click="loadVaultCfg">Открыть настройки Vault</button></div>
           <div class="hr"></div>
           <h3>Запасная модель</h3>
           <p class="muted">Если основная модель не ответила (ошибка провайдера, пустой ответ) — ход можно повторить запасной: автоматически или кнопкой «⚡ запасной моделью» в баннере ошибки.</p>
@@ -10737,20 +10866,41 @@ createApp({
               <label>Характер и манера речи персонажа
                 <textarea rows="3" v-model="charEdit.voice.voice_description" @change="saveCharacter"
                           placeholder="Возраст, тембр, темп, привычки: «хрипловатый, усталый, говорит медленно, с ленивой усмешкой»"></textarea></label>
+              <!-- Метки голоса из библиотеки ElevenLabs — только для справки: актёрскую задачу выше они не трогают. -->
+              <p v-if="charEdit.voice.library_labels" class="field-hint voice-labels">Метки голоса в ElevenLabs: {{ charEdit.voice.library_labels }}</p>
+              <p class="field-hint">Модель озвучки — <b>{{ voiceModelLabel(elModelNow()) }}</b> («Подключение» → «Озвучка ElevenLabs»).
+                Ниже — только то, что эта модель понимает.</p>
               <label>Стабильность <span class="range-val">{{ charEdit.voice.voice_settings.stability.toFixed(2) }}</span>
-                <input type="range" min="0" max="1" step="0.01" v-model.number="charEdit.voice.voice_settings.stability" @change="saveCharacter" /></label>
-              <p class="field-hint">Меньше — живее и эмоциональнее, больше — ровнее и предсказуемее.</p>
-              <label>Чёткость / сходство с голосом <span class="range-val">{{ charEdit.voice.voice_settings.similarity_boost.toFixed(2) }}</span>
+                <input type="range" min="0" max="1" :step="elFamily() === 'v3' ? 0.5 : 0.01" v-model.number="charEdit.voice.voice_settings.stability" @change="saveCharacter" /></label>
+              <p class="field-hint">{{ elFamily() === 'v3' ? 'У v3 три ступени: 0 — творчески, 0.5 — естественно, 1 — ровно.' : 'Меньше — живее и эмоциональнее (Creative), больше — ровнее и предсказуемее (Robust).' }}</p>
+              <label>Сходство с голосом <span class="range-val">{{ charEdit.voice.voice_settings.similarity_boost.toFixed(2) }}</span>
                 <input type="range" min="0" max="1" step="0.01" v-model.number="charEdit.voice.voice_settings.similarity_boost" @change="saveCharacter" /></label>
-              <label>Преувеличение стиля <span class="range-val">{{ charEdit.voice.voice_settings.style.toFixed(2) }}</span>
-                <input type="range" min="0" max="1" step="0.01" v-model.number="charEdit.voice.voice_settings.style" @change="saveCharacter" /></label>
-              <p v-if="(elModel || '').startsWith('eleven_v4')" class="field-hint">Модель озвучки — {{ elModel }}: она использует только
-                стабильность и сходство; «Преувеличение стиля» и усиление голоса действуют на v3/v2.</p>
-              <label class="check"><input type="checkbox" v-model="charEdit.voice.voice_settings.use_speaker_boost" @change="saveCharacter" />
-                Усиление сходства (Speaker Boost)</label>
+              <template v-if="elFamily() === 'v4'">
+                <label>Clone Strength <span class="range-val">{{ charEdit.voice.voice_settings.clone_strength.toFixed(2) }}</span>
+                  <input type="range" min="0" max="1" step="0.01" v-model.number="charEdit.voice.voice_settings.clone_strength" @change="saveCharacter" /></label>
+                <p class="field-hint">Только для профессиональных клонов голоса, обученных под v4. Обычно 0 — тогда в запрос не уходит.</p>
+              </template>
+              <template v-if="elFamily() === 'v2'">
+                <label>Преувеличение стиля <span class="range-val">{{ charEdit.voice.voice_settings.style.toFixed(2) }}</span>
+                  <input type="range" min="0" max="1" step="0.01" v-model.number="charEdit.voice.voice_settings.style" @change="saveCharacter" /></label>
+                <label class="check"><input type="checkbox" v-model="charEdit.voice.voice_settings.use_speaker_boost" @change="saveCharacter" />
+                  Усиление сходства (Speaker Boost)</label>
+              </template>
+              <div class="voice-pick">
+                <label class="voice-half">Язык
+                  <select v-model="charEdit.voice.language_code" @change="saveCharacter" :disabled="elModelNow().startsWith('eleven_multilingual_v2')">
+                    <option v-for="l in voiceLangs" :key="l[0]" :value="l[0]">{{ l[1] }}</option>
+                  </select></label>
+                <label class="voice-half">Нормализация текста
+                  <select v-model="charEdit.voice.apply_text_normalization" @change="saveCharacter">
+                    <option value="auto">авто</option><option value="on">всегда (числа, даты словами)</option><option value="off">выключена</option>
+                  </select></label>
+              </div>
+              <label class="check"><input type="checkbox" v-model="charEdit.voice.voice_actions" @change="saveCharacter" />
+                <span>Озвучивать описания действий в *звёздочках* (весь текст действий; убираются только звёздочки)</span></label>
               <label class="check"><input type="checkbox" v-model="charEdit.voice.directing_enabled" @change="saveCharacter" />
-                <span>Умная эмоциональная режиссура (теги v3/v4): перед озвучкой быстрая модель расставит
-                <code>[sighs]</code>, <code>[whispers]</code>, паузы — под характер и настроение реплики</span></label>
+                <span>Умная эмоциональная режиссура (v3/v4): перед озвучкой модель режиссуры добавит 1–2 мягкие
+                подсказки на абзац — <code>[warmly]</code>, <code>[soft, quiet tone]</code>, паузы — не меняя и не выкидывая ни слова</span></label>
               <div class="row voice-test">
                 <button @click="testCharVoice" :disabled="(voiceTest.busy && voiceTest.cid === charEdit.id) || !charEdit.voice.voice_id">
                   {{ voiceTest.busy && voiceTest.cid === charEdit.id ? '⏳ Записываю…' : '▶ Прослушать тестовую фразу' }}</button>

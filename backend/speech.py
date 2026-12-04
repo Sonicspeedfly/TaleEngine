@@ -9,7 +9,7 @@
 Озвучка сообщения (POST /api/voice/speak-message):
   1. кэш: у сообщения уже есть озвучка того же текста тем же голосом — отдаём
      её сразу, без запроса в ElevenLabs и без LLM;
-  2. режиссура (если включена): быстрая модель ОСНОВНОГО аккаунта расставляет
+  2. режиссура (если включена): модель режиссуры («Маршрутизация задач») расставляет
      аудио-теги ([sighs], [whispers], паузы…) под характер и настроение,
      не меняя слов;
   3. ElevenLabs TTS (модель — из «Подключения», голос и ползунки — персонажа);
@@ -27,9 +27,13 @@ import re
 
 log = logging.getLogger("taleengine.speech")
 
-DEFAULT_SETTINGS = {"stability": 0.38, "similarity_boost": 0.80, "style": 0.30, "use_speaker_boost": True}
-CHUNK_CHARS = 4000          # ElevenLabs принимает до ~5000 символов за запрос
+# Умолчания (2.41.0) — как у ElevenLabs: Stability 0.5, Similarity 0.75; Style
+# и Speaker Boost — только у моделей v2/v2.5; Clone Strength — только у v4.
+DEFAULT_SETTINGS = {"stability": 0.50, "similarity_boost": 0.75, "style": 0.0, "use_speaker_boost": True,
+                    "clone_strength": 0.0}
+CHUNK_CHARS = 4000          # старое разбиение (для режиссуры); ElevenLabs — voice.char_limit()
 MAX_TEXT_CHARS = 20000      # больше — не озвучиваем (дорого и долго)
+NORMALIZATION = ("auto", "on", "off")
 _locks: dict[int, asyncio.Lock] = {}
 
 
@@ -52,33 +56,66 @@ def char_voice(raw) -> dict:
     raw = raw if isinstance(raw, dict) else {}
     st = raw.get("voice_settings") if isinstance(raw.get("voice_settings"), dict) else {}
     vid = str(raw.get("voice_id") or "").strip()
+    lang = str(raw.get("language_code") or "ru").strip().lower()
+    norm = str(raw.get("apply_text_normalization") or "auto").strip().lower()
     return {
         "voice_id": vid if re.fullmatch(r"[A-Za-z0-9]{8,64}", vid) else "",
         "voice_name": str(raw.get("voice_name") or "").strip()[:80],
+        # Своя актёрская задача персонажа (по-русски) — импорт голоса её не трогает;
+        # метки голоса из библиотеки ElevenLabs — отдельно, только для справки.
         "voice_description": str(raw.get("voice_description") or "").strip()[:1500],
+        "library_labels": str(raw.get("library_labels") or "").strip()[:300],
         "voice_settings": {
             "stability": _num(st.get("stability"), DEFAULT_SETTINGS["stability"]),
             "similarity_boost": _num(st.get("similarity_boost"), DEFAULT_SETTINGS["similarity_boost"]),
             "style": _num(st.get("style"), DEFAULT_SETTINGS["style"]),
             "use_speaker_boost": bool(st.get("use_speaker_boost", True)),
+            "clone_strength": _num(st.get("clone_strength"), DEFAULT_SETTINGS["clone_strength"]),
         },
+        "language_code": lang if re.fullmatch(r"auto|[a-z]{2,3}", lang) else "ru",
+        "apply_text_normalization": norm if norm in NORMALIZATION else "auto",
         "directing_enabled": bool(raw.get("directing_enabled", True)),
+        # Озвучивать описания действий в *звёздочках*: да — весь текст действий
+        # остаётся (снимаются только звёздочки), нет — действия не читаются.
+        "voice_actions": bool(raw.get("voice_actions", True)),
     }
 
 
 def api_settings(model: str, s: dict) -> dict:
     """
-    Ползунки → voice_settings для конкретной модели. Eleven v4 знает только
-    Stability и Similarity (Style и Speaker Boost у неё нет); v3 принимает
-    стабильность ступенями 0 / 0.5 / 1 (Creative / Natural / Robust).
+    Ползунки → voice_settings ровно под модель (лишнее поле — 400 у ElevenLabs):
+      * v4 / v4 Turbo — stability, similarity_boost и clone_strength (только
+        если > 0: он для профессиональных клонов, обучённых под v4);
+      * v3 — stability ступенями 0 / 0.5 / 1 (Creative / Natural / Robust) и
+        similarity_boost;
+      * v2 / v2.5 — плюс style и use_speaker_boost.
     """
+    from backend.voice import family
+
+    f = family(model)
     stab = s.get("stability", DEFAULT_SETTINGS["stability"])
-    if model.startswith("eleven_v4"):
-        return {"stability": stab, "similarity_boost": s.get("similarity_boost", 0.8)}
-    if model == "eleven_v3":
-        stab = min((0.0, 0.5, 1.0), key=lambda x: abs(x - stab))
-    return {"stability": stab, "similarity_boost": s.get("similarity_boost", 0.8),
-            "style": s.get("style", 0.3), "use_speaker_boost": bool(s.get("use_speaker_boost", True))}
+    sim = s.get("similarity_boost", DEFAULT_SETTINGS["similarity_boost"])
+    if f == "v4":
+        out = {"stability": stab, "similarity_boost": sim}
+        if (s.get("clone_strength") or 0) > 0:
+            out["clone_strength"] = s["clone_strength"]
+        return out
+    if f == "v3":
+        return {"stability": min((0.0, 0.5, 1.0), key=lambda x: abs(x - stab)), "similarity_boost": sim}
+    return {"stability": stab, "similarity_boost": sim, "style": s.get("style", 0.0),
+            "use_speaker_boost": bool(s.get("use_speaker_boost", True))}
+
+
+def request_body(model: str, cv: dict, text: str) -> dict:
+    """Тело запроса TTS под модель: language_code (не у multilingual_v2) и нормализация текста."""
+    body = {"text": text, "model_id": model, "voice_settings": api_settings(model, cv.get("voice_settings") or {})}
+    lang = cv.get("language_code") or "auto"
+    if lang != "auto" and not model.startswith("eleven_multilingual_v2"):
+        body["language_code"] = lang
+    norm = cv.get("apply_text_normalization") or "auto"
+    if norm in NORMALIZATION and norm != "auto":
+        body["apply_text_normalization"] = norm
+    return body
 
 
 # ================================ текст ================================
@@ -106,6 +143,75 @@ def clean_text(text: str, keep_marks: bool = False) -> str:
     t = re.sub(r"[ \t]+", " ", t)
     t = re.sub(r"\n{3,}", "\n\n", t)
     return t.strip()
+
+
+_ACTION_RE = re.compile(r"(?<![*\w])\*(?!\s)([^*\n]{1,600}?)(?<!\s)\*(?![*\w])")
+
+
+def apply_actions(raw: str, voice_actions: bool) -> str:
+    """
+    Описания действий в *звёздочках*: озвучивать — оставить текст целиком (снять
+    только звёздочки), нет — убрать их из озвучки (из реплики они не пропадают).
+    """
+    if voice_actions:
+        return raw
+    out = _ACTION_RE.sub("", raw or "")
+    return re.sub(r"[ \t]{2,}", " ", out).strip() or raw
+
+
+_UNITS = {"ч": "час", "час": "час", "с": "секунду", "сек": "секунду", "мин": "минуту", "мес": "месяц",
+          "год": "год", "г": "год", "день": "день", "сут": "сутки", "нед": "неделю", "шт": "штуку", "кг": "килограмм",
+          "м": "метр", "км": "километр", "л": "литр", "чел": "человека"}
+
+
+def _plural(n: int, one: str, few: str, many: str) -> str:
+    n = abs(n) % 100
+    if 11 <= n <= 14:
+        return many
+    return one if n % 10 == 1 else few if 2 <= n % 10 <= 4 else many
+
+
+def _dollars(m) -> str:
+    raw = re.sub(r"[\s,]", "", m.group("n") or "")
+    mult = (m.group("mult") or "").lower().rstrip(".")
+    try:
+        val = float(raw.replace(",", "."))
+    except ValueError:
+        return m.group(0)
+    whole = int(val)
+    num = raw if "." in raw else str(whole)
+    if mult:
+        forms = {"тыс": ("тысяча", "тысячи", "тысяч"), "k": ("тысяча", "тысячи", "тысяч"),
+                 "млн": ("миллион", "миллиона", "миллионов"), "m": ("миллион", "миллиона", "миллионов"),
+                 "млрд": ("миллиард", "миллиарда", "миллиардов")}.get(mult)
+        word = _plural(whole, *forms) if forms and "." not in raw else (forms[1] if forms else mult)
+        return f"{num} {word} долларов"
+    return f"{num} {_plural(whole, 'доллар', 'доллара', 'долларов') if '.' not in raw else 'доллара'}"
+
+
+def normalize_for_tts(text: str, lang: str = "ru") -> str:
+    """
+    Сырой синтаксис → то, что голос прочитает по-человечески (2.41.0):
+    ссылки — доменом, длинные идентификаторы — коротко, «$» — словами,
+    дроби и «км/ч» — предлогами (для русского).
+    """
+    t = text or ""
+    t = re.sub(r"https?://(?:www\.)?([^/\s]+)\S*", lambda m: m.group(1), t)          # ссылка → домен
+    t = re.sub(r"\b(?=[A-Za-z0-9_-]{20,}\b)(?=[A-Za-z_-]*\d)(?=\d*[A-Za-z])[A-Za-z0-9_-]{20,}\b",
+               lambda m: "идентификатор " + m.group(0)[-4:], t)                         # хеши и id
+    russian = lang in ("ru", "auto") and bool(re.search(r"[а-яё]", t, re.I))
+    if not russian:
+        return t
+    num = r"(?P<n>\d(?:[\d,]|\s(?=\d{3}\b))*(?:\.\d+)?)"
+    t = re.sub(r"\$\s?" + num + r"(?:\s?(?P<mult>тыс\.?|млн|млрд|[kKmM]\b))?", _dollars, t)
+    t = re.sub(num + r"(?:\s?(?P<mult>тыс\.?|млн|млрд))?\s?\$", _dollars, t)
+    t = re.sub(r"\b(\d{4})\s*/\s*(\d{4})\b", r"\1–\2", t)                              # 2024/2025 → годы
+    t = re.sub(r"\b(\d+)\s*/\s*(\d+)\b", r"\1 из \2", t)                              # 3/5 → 3 из 5
+    t = re.sub(r"\b([а-яё]{1,4})/([а-яё]{1,4})\b",
+               lambda m: f"{m.group(1)} в {_UNITS[m.group(2).lower()]}" if m.group(2).lower() in _UNITS
+               else f"{m.group(1)} или {m.group(2)}", t, flags=re.I)                   # км/ч, он/она
+    t = re.sub(r"(?<=[а-яё])\s*/\s*(?=[а-яё])", " или ", t, flags=re.I)                # слово/слово
+    return t
 
 
 def text_hash(text: str) -> str:
@@ -139,16 +245,16 @@ def chunks(text: str, limit: int = CHUNK_CHARS) -> list[str]:
 # ================================ режиссура ================================
 
 DIRECT_PROMPT = """Ты — режиссёр озвучки. Тебе дают реплику персонажа ролевого чата. Подготовь её для
-синтеза речи ElevenLabs ({model}): расставь аудио-теги в квадратных скобках (по-английски) там, где меняется
-подача, — эмоции и подача: [sighs] [whispers] [softly] [laughs] [chuckles] [smirks] [sarcastic] [curious]
-[excited] [nervous] [sad] [angry] [shouts] [exhales]; паузы — многоточием «…»{extra}.
+синтеза речи ElevenLabs ({model}): добавь естественные подсказки подачи в квадратных скобках (по-английски)
+там, где меняется интонация{cues}; паузы — многоточием «…»{extra}.
 
 Правила:
-- Слова прямой речи НЕ меняй, не переводи, не добавляй и не выкидывай.
-- Повествование и действия от третьего лица (обычно в *звёздочках* или курсивом: «*улыбается*»)
-  преврати в подходящий тег подачи ([smiles], [leans closer, softly]) или убери, если озвучивать нечего.
-  Если вся реплика — повествование, оставь её как текст рассказчика.
-- 1–3 тега на фразу, не перегружай. Без Markdown, без кавычек вокруг ответа, без пояснений.
+- ВЕСЬ текст остаётся: ни одного предложения не удаляй, не пересказывай и не сокращай — ни реплики, ни
+  описания действий и повествования (они читаются как текст рассказчика). Слова не меняй, не переводи и
+  не добавляй — только вставляй подсказки в скобках.
+- Не больше 1–2 мягких подсказок на абзац. Без SSML и без разметки, без кавычек вокруг ответа, без пояснений.
+- Никаких резких перепадов громкости: [shouting] и [whisper] — только если в тексте и правда крик или
+  шёпот; обычно хватает [warmly], [softly], [playful chuckle], [soft, quiet tone], [thoughtful].
 - Ответь ТОЛЬКО готовым текстом для озвучки.
 
 Персонаж: {name}
@@ -156,24 +262,11 @@ DIRECT_PROMPT = """Ты — режиссёр озвучки. Тебе дают �
 Манера речи и голос: {voice_description}"""
 
 
-def _primary_connection(connection: dict) -> tuple[dict, str]:
-    """Подключение и модель режиссуры строго на ОСНОВНОМ аккаунте."""
-    from backend import media_vault
+def director_route(connection: dict) -> tuple[dict, str]:
+    """Модель режиссуры: «Подключение» → «Маршрутизация задач» (по умолчанию — быстрая модель)."""
+    from backend import llm_gateway
 
-    conn = dict(connection or {})
-    accounts = [a for a in conn.get("accounts") or [] if isinstance(a, dict)]
-    main = next((i for i, a in enumerate(accounts) if not str(a.get("prefix") or "").strip()), None)
-    if main is None:
-        conn["accounts"], conn["active_account"] = [], 0
-    else:
-        conn["active_account"] = main
-    model = (conn.get("summary_model") or conn.get("default_model") or "").strip()
-    prefixes = [str(a.get("prefix") or "").strip() for a in accounts]
-    for p in prefixes:
-        if p and model.startswith(p):
-            model = model[len(p):]
-    model = re.sub(r"^acc\d+/", "", model)
-    return conn, media_vault.assert_primary(model)
+    return llm_gateway.route_role(connection, "voice_director_model", fast_default=True)
 
 
 async def direct(raw: str, character, cv: dict, connection: dict, model_tts: str) -> str:
@@ -181,10 +274,10 @@ async def direct(raw: str, character, cv: dict, connection: dict, model_tts: str
     Расставить аудио-теги быстрой моделью основного аккаунта. Длинную реплику —
     кусками (ответ не обрежется лимитом вывода). Сбой куска — его чистый текст.
     """
-    conn, model = _primary_connection(connection)
-    soft = clean_text(raw, keep_marks=True)
+    conn, model = director_route(connection)
+    soft = clean_text(apply_actions(raw, cv.get("voice_actions", True)), keep_marks=True)
     if not model:
-        return clean_text(raw)
+        return clean_text(apply_actions(raw, cv.get("voice_actions", True)))
     parts = chunks(soft, 3000)
     done = await asyncio.gather(*(_direct_one(p, character, cv, conn, model, model_tts) for p in parts))
     return "\n\n".join(d for d in done if d)
@@ -194,11 +287,15 @@ async def _direct_one(text: str, character, cv: dict, conn: dict, model: str, mo
     from backend import llm_gateway
     from backend.schemas import GenerationParams
 
+    from backend.voice import family
+
     plain_src = re.sub(r"[*_~`]+", "", text).strip()
-    extra = ("; звуки окружения тоже можно тегом: [door creaks], [rain]"
-             if model_tts.startswith("eleven_v4") else "")
+    v4 = family(model_tts) == "v4"
+    cues = (" (Eleven v4 понимает свободные подсказки: [warmly], [playful chuckle], [soft, quiet tone], "
+            "[tired sigh])" if v4 else " ([sighs], [softly], [laughs], [curious], [sarcastic])")
+    extra = "; редкий звук окружения тоже можно подсказкой: [door creaks]" if v4 else ""
     system = DIRECT_PROMPT.format(
-        model=model_tts, extra=extra, name=getattr(character, "name", "") or "персонаж",
+        model=model_tts, cues=cues, extra=extra, name=getattr(character, "name", "") or "персонаж",
         personality=(getattr(character, "personality", "") or "")[:800] or "—",
         voice_description=cv.get("voice_description") or "—")
     try:
@@ -214,34 +311,68 @@ async def _direct_one(text: str, character, cv: dict, conn: dict, model: str, mo
     if llm_gateway.is_length_finish(probe.get("finish_reason")):
         return plain_src   # ответ оборван лимитом — хвост реплики потерялся бы
     out = re.sub(r"[*_~`]+", "", (out or "").strip().strip("«»\"")).strip()
-    # Защита от «пересказа»: ответ сильно короче/длиннее исходника — берём исходник.
-    plain = re.sub(r"\[[^\]]{1,60}\]", "", out)
-    if not out or len(plain) < len(plain_src) * 0.5 or len(plain) > len(plain_src) * 1.6 + 200:
+    # Защита от «пересказа» и выброшенных действий: без подсказок текст должен
+    # остаться почти тем же (±10 %) — иначе берём исходник целиком.
+    plain = re.sub(r"\s+", " ", re.sub(r"\[[^\]]{1,60}\]", "", out)).strip()
+    src = re.sub(r"\s+", " ", plain_src).strip()
+    if not out or len(plain) < len(src) * 0.9 or len(plain) > len(src) * 1.15 + 40:
         return plain_src
     return out
 
 
 # ================================ ElevenLabs ================================
 
-async def synth(key: str, voice_id: str, text: str, model: str, settings: dict) -> bytes:
-    """Один или несколько запросов TTS (длинный текст — кусками), mp3 одним файлом."""
+def paragraph_chunks(text: str, limit: int) -> list[str]:
+    """
+    Текст в лимит модели — одним куском; длиннее — строго по абзацам (абзац
+    длиннее лимита — по предложениям), чтобы стыки приходились на паузы.
+    """
+    if len(text) <= limit:
+        return [text]
+    out, cur = [], ""
+    for para in [p for p in re.split(r"\n\s*\n", text) if p.strip()]:
+        pieces = [para] if len(para) <= limit else chunks(para, limit)
+        for piece in pieces:
+            if cur and len(cur) + 2 + len(piece) > limit:
+                out.append(cur)
+                cur = piece
+            else:
+                cur = (cur + "\n\n" + piece) if cur else piece
+    if cur:
+        out.append(cur)
+    return out
+
+
+async def synth(key: str, voice_id: str, text: str, model: str, cv: dict) -> bytes:
+    """
+    Озвучка: до лимита модели (v4 — 10 000 символов) — одним запросом; длиннее —
+    по абзацам с previous_text/next_text (ровный тон и громкость на стыках).
+    Итог — один mp3 через мастеринг ffmpeg (voice.master).
+    """
     import httpx
 
     from backend import voice
 
-    parts = chunks(text)
+    if "voice_settings" not in (cv or {}):          # совместимость: передали голые ползунки
+        cv = {**char_voice({}), "voice_settings": {**char_voice({})["voice_settings"], **(cv or {})}}
+    parts = paragraph_chunks(text, voice.char_limit(model))
     audio: list[bytes] = []
-    async with httpx.AsyncClient(timeout=180) as client:
-        for part in parts:
+    async with httpx.AsyncClient(timeout=300) as client:
+        for i, part in enumerate(parts):
+            body = request_body(model, cv, part)
+            if len(parts) > 1:
+                if i > 0:
+                    body["previous_text"] = parts[i - 1][-1000:]
+                if i + 1 < len(parts):
+                    body["next_text"] = parts[i + 1][:1000]
             r = await client.post(f"{voice.API}/text-to-speech/{voice_id}?output_format=mp3_44100_128",
-                                  json={"text": part, "model_id": model, "voice_settings": api_settings(model, settings)},
-                                  headers={"xi-api-key": key, "accept": "audio/mpeg"})
+                                  json=body, headers={"xi-api-key": key, "accept": "audio/mpeg"})
             if r.status_code >= 300:
                 detail = r.text[:300].replace(key, "…")
                 raise SpeechError(f"ElevenLabs ({r.status_code}): {detail}")
             audio.append(r.content)
-    # mp3 одного формата склеивается кадрами; громкость — ffmpeg loudnorm (тихий ElevenLabs).
-    return await voice.louder(b"".join(audio))
+    # mp3 одного формата склеивается кадрами; мастеринг выравнивает громкость целиком.
+    return await voice.master(b"".join(audio))
 
 
 def _speech_dir() -> str:
@@ -324,13 +455,14 @@ async def _speak_locked(db, msg, sess, user, connection, custom_text, force) -> 
     model = cfg.get("model") or voice.DEFAULT_MODEL
     if custom_text is not None:
         script = source                                   # свой текст — как есть, без режиссуры
-    elif cv["directing_enabled"] and model in voice.TAG_MODELS:
+    elif cv["directing_enabled"] and voice.tags_ok(model):
         script = await direct(raw, character, cv, connection, model)
     else:
-        script = source
-    if model not in voice.TAG_MODELS:
+        script = clean_text(apply_actions(raw, cv["voice_actions"])) or source
+    if not voice.tags_ok(model):
         script = re.sub(r"\[[a-zA-Z][^\]]{0,60}\]\s*", "", script).strip() or source
-    audio = await synth(key, cv["voice_id"], script, model, cv["voice_settings"])
+    script = normalize_for_tts(script, cv["language_code"])
+    audio = await synth(key, cv["voice_id"], script, model, cv)
     if not audio:
         raise SpeechError("ElevenLabs вернул пустой звук.")
 
@@ -410,10 +542,10 @@ async def sample(db, character, cv: dict, connection: dict) -> dict:
     if not key:
         raise SpeechError("Нет ключа ElevenLabs — добавьте его во вкладке «Подключение».")
     model = cfg.get("model") or voice.DEFAULT_MODEL
-    tagged = cv["directing_enabled"] and model in voice.TAG_MODELS
+    tagged = cv["directing_enabled"] and voice.tags_ok(model)
     script = ""
     try:
-        conn, llm = _primary_connection(connection)
+        conn, llm = director_route(connection)
         if llm:
             script = await asyncio.wait_for(llm_gateway.complete([{"role": "user", "content": GREETING_PROMPT.format(
                 tags="Добавь 1 аудио-тег ElevenLabs по-английски в квадратных скобках ([warmly], [chuckles]…). "
@@ -432,5 +564,5 @@ async def sample(db, character, cv: dict, connection: dict) -> dict:
         script = ("[warmly] " if tagged else "") + "Привет! Вот так звучит мой голос."
     if not tagged:
         script = re.sub(r"\[[a-zA-Z][^\]]{0,60}\]\s*", "", script).strip()
-    audio = await synth(key, cv["voice_id"], script, model, cv["voice_settings"])
+    audio = await synth(key, cv["voice_id"], normalize_for_tts(script, cv["language_code"]), model, cv)
     return {"audio": "data:audio/mpeg;base64," + base64.b64encode(audio).decode(), "script": script, "model": model}

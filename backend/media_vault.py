@@ -14,15 +14,23 @@ JSON, которые Vertex не принимает, а память серве�
   2. сервер пишет куски прямо в файл на диске (data/media/), без base64 и без
      чтения целиком в память;
   3. после сборки — длительность (ffprobe, если есть) и загрузка в Google
-     Cloud Storage ОСНОВНОГО аккаунта (resumable upload кусками по 16 МБ);
+     Cloud Storage — бакет из настроек Vault (resumable upload кусками по 16 МБ);
   4. модель получает файл ссылкой gs://… на ходу, где он прислан, а в
      следующих ходах — коротким текстовым тегом «Media Vault» (имя, длина,
      размер), а не тем же файлом снова и снова.
 
-Хранилище — всегда ОСНОВНОГО аккаунта (проект с пустым префиксом): медиа
-Vault никогда не уходит в проект второго аккаунта («acc2/…», см.
-assert_primary). Бакет — MEDIA_GCS_BUCKET из .env или бакет, который нашла
-проверка «Файлы для модели» у модели основного аккаунта.
+Хранилище (2.41.0) настраивается в «Подключении» → «Media Vault» и действует
+сразу, без перезапуска: бакет, вход (файл входа Google или ключ сервисного
+аккаунта), чей это бакет (префикс аккаунта) и как модели получают файлы:
+  * auto — gs:// для моделей аккаунта-владельца бакета, подписанная https-
+    ссылка для моделей других аккаунтов (и повтор ссылкой, если Google
+    ответил 403);
+  * gs — всегда gs://;
+  * signed — всегда подписанная ссылка.
+Подписанная ссылка — GCS V4 (ключ сервисного аккаунта, backend/gsign.py) или,
+без ключа, временная ссылка самого TaleEngine (нужен «Публичный адрес»).
+Значения из .env (MEDIA_GCS_BUCKET) — только начальные, пока настройки не
+сохранены в интерфейсе. Имён аккаунтов, проектов и бакетов в коде нет.
 """
 from __future__ import annotations
 
@@ -98,31 +106,126 @@ def max_bytes() -> int:
     return int(settings.MEDIA_VAULT_MAX_MB) * 1024 * 1024
 
 
-# ================================ основной аккаунт ================================
+# ================================ настройки хранилища ================================
 
-def assert_primary(name: str) -> str:
-    """
-    Жёсткая защита: Vault, хранилище и инструменты ходят только в ОСНОВНОЙ
-    аккаунт. Имя модели или бакета со знаком второго аккаунта — ошибка.
-    """
-    n = (name or "").strip()
-    banned = [b.strip() for b in (settings.VAULT_FORBIDDEN or "").split(",") if b.strip()]
-    if re.match(r"^acc\d+/", n) or ".gcloud-acc" in n or any(b in n for b in banned):
-        raise VaultError(f"Запрещено: «{n}» относится ко второму аккаунту, а Vault работает только "
-                         "с основным.")
-    return n
+SETTINGS_KEY = "vault"
+DELIVERY = ("auto", "gs", "signed")
+DEFAULT_CFG = {"bucket": "", "creds_path": "", "creds_json": "", "owner_prefix": "", "delivery": "auto",
+               "public_url": "", "link_secret": "", "link_ttl": 3600}
+_cfg: dict = {}   # действующие настройки (обновляются при сохранении — без перезапуска)
+
+
+def cfg() -> dict:
+    out = {**DEFAULT_CFG, **_cfg}
+    if not out["bucket"] and not _cfg.get("_saved"):
+        out["bucket"] = (settings.MEDIA_GCS_BUCKET or "").strip()   # .env — только начальное значение
+    return out
+
+
+async def load_settings(db=None) -> dict:
+    """Перечитать настройки Vault из базы (при старте и после сохранения)."""
+    from backend.models import AppSetting
+
+    async def _read(d):
+        row = await d.get(AppSetting, SETTINGS_KEY)
+        return row.value if row and isinstance(row.value, dict) else None
+
+    if db is None:
+        from backend.database import AsyncSessionLocal
+
+        async with AsyncSessionLocal() as d:
+            raw = await _read(d)
+    else:
+        raw = await _read(db)
+    _cfg.clear()
+    if raw:
+        _cfg.update({k: raw[k] for k in DEFAULT_CFG if k in raw})
+        _cfg["_saved"] = True
+    return cfg()
+
+
+def public_cfg(c: dict | None = None) -> dict:
+    """Для браузера: ключ сервисного аккаунта и секрет ссылок не отдаём."""
+    c = c or cfg()
+    info = _sa_info(c)
+    return {"bucket": c["bucket"], "creds_path": c["creds_path"], "owner_prefix": c["owner_prefix"],
+            "delivery": c["delivery"], "public_url": c["public_url"], "link_ttl": c["link_ttl"],
+            "creds_json_set": bool(c.get("creds_json")),
+            "service_account": (info or {}).get("client_email", ""),
+            "signing": "gcs" if info else ("link" if c["public_url"] else "")}
+
+
+async def save_settings(db, data: dict) -> dict:
+    from backend.models import AppSetting
+
+    old = cfg()
+    new = dict(old)
+    for k in ("bucket", "creds_path", "owner_prefix", "public_url"):
+        if k in data and data[k] is not None:
+            new[k] = "".join(str(data[k]).split()) if k != "creds_path" else str(data[k]).strip()
+    new["bucket"] = re.sub(r"^gs://", "", new["bucket"]).strip("/")
+    if new["owner_prefix"] and not new["owner_prefix"].endswith("/"):
+        new["owner_prefix"] += "/"
+    if data.get("delivery") in DELIVERY:
+        new["delivery"] = data["delivery"]
+    try:
+        new["link_ttl"] = max(300, min(int(data.get("link_ttl") or old["link_ttl"]), 7 * 86400))
+    except (TypeError, ValueError):
+        pass
+    js = data.get("creds_json")
+    if isinstance(js, str) and js.strip():          # пусто — оставить прежний ключ
+        try:
+            parsed = json.loads(js)
+        except ValueError:
+            raise VaultError("Ключ сервисного аккаунта — не JSON")
+        if not isinstance(parsed, dict) or not parsed.get("type"):
+            raise VaultError("Это не файл ключа Google (нет поля type)")
+        new["creds_json"] = js.strip()
+    if data.get("clear_creds_json"):
+        new["creds_json"] = ""
+    if not new.get("link_secret"):
+        new["link_secret"] = uuid.uuid4().hex + uuid.uuid4().hex
+    value = {k: new[k] for k in DEFAULT_CFG}
+    row = await db.get(AppSetting, SETTINGS_KEY)
+    if row is None:
+        db.add(AppSetting(key=SETTINGS_KEY, value=value))
+    else:
+        row.value = value
+    await db.commit()
+    return await load_settings(db)
+
+
+def _sa_info(c: dict | None = None) -> dict | None:
+    """Ключ сервисного аккаунта (вставленный JSON или файл), если он есть."""
+    c = c or cfg()
+    raw = None
+    if c.get("creds_json"):
+        try:
+            raw = json.loads(c["creds_json"])
+        except ValueError:
+            raw = None
+    elif c.get("creds_path") and os.path.exists(c["creds_path"]):
+        try:
+            with open(c["creds_path"], encoding="utf-8") as fh:
+                raw = json.load(fh)
+        except (OSError, ValueError):
+            raw = None
+    if isinstance(raw, dict) and raw.get("type") == "service_account" and raw.get("private_key"):
+        return raw
+    return None
 
 
 def primary_bucket() -> str:
-    """Бакет основного аккаунта: .env или найденный проверкой «Файлы для модели»."""
-    if settings.MEDIA_GCS_BUCKET:
-        return assert_primary(settings.MEDIA_GCS_BUCKET.strip())
+    """Бакет Vault: из настроек (или .env до первого сохранения), иначе найденный «Файлами для модели»."""
+    b = cfg()["bucket"]
+    if b:
+        return b
     from backend import media_refs
 
     for cap in media_refs._caps.values():
         alias = str(cap.get("alias") or "")
         if cap.get("ok") and cap.get("family") == "gcs" and cap.get("bucket") and "/" not in alias:
-            return assert_primary(cap["bucket"])
+            return cap["bucket"]
     return ""
 
 
@@ -191,14 +294,19 @@ def is_vault(meta) -> bool:
 # ================================ Google Cloud Storage ================================
 
 async def _gcs_token() -> tuple[str, str]:
-    from backend import gcp_billing
+    """Токен для бакета Vault: ключ сервисного аккаунта, файл входа из настроек или вход сервера."""
+    from backend import gcp_billing, gsign
 
-    token, info = await gcp_billing.access_token("")
-    return token, info.get("quota_project") or ""
+    info = _sa_info()
+    if info:
+        return await gsign.sa_token(info), ""
+    path = cfg()["creds_path"]
+    token, meta = await gcp_billing.access_token(path if path and os.path.exists(path) else "")
+    return token, meta.get("quota_project") or ""
 
 
 async def upload_to_gcs(media_id: str) -> None:
-    """Загрузка файла Vault в бакет основного аккаунта (resumable, кусками)."""
+    """Загрузка файла Vault в бакет из настроек (resumable, кусками)."""
     from backend import models
     from backend.database import AsyncSessionLocal
 
@@ -230,19 +338,19 @@ async def upload_to_gcs(media_id: str) -> None:
 
 
 async def put_file(path: str, obj: str, mime: str, name: str = "", progress_key: str = "") -> str:
-    """Файл с диска — в бакет ОСНОВНОГО аккаунта (resumable, кусками). Ответ — gs://…"""
+    """Файл с диска — в бакет Vault (resumable, кусками). Ответ — gs://…"""
     import httpx
 
     bucket = primary_bucket()
     if not bucket:
-        raise VaultError("Не знаю бакет основного аккаунта: проверьте «Файлы для модели» "
-                         "или задайте MEDIA_GCS_BUCKET в .env.")
+        raise VaultError("Не задан бакет Media Vault: «Подключение» → «Media Vault» → «Бакет» "
+                         "(или проверьте «Файлы для модели»).")
     size = os.path.getsize(path)
     token, quota = await _gcs_token()
     headers = {"Authorization": f"Bearer {token}", "X-Upload-Content-Type": mime,
                "X-Upload-Content-Length": str(size), "Content-Type": "application/json"}
     if quota:
-        headers["x-goog-user-project"] = assert_primary(quota)
+        headers["x-goog-user-project"] = quota
     async with httpx.AsyncClient(timeout=httpx.Timeout(120, read=300)) as client:
         r = await client.post(
             f"https://storage.googleapis.com/upload/storage/v1/b/{quote(bucket)}/o"
@@ -334,19 +442,19 @@ def now() -> float:
 
 # ================================ только основной аккаунт ================================
 
-def _secondary_model(model: str, connection: dict | None) -> bool:
+def model_account(model: str, connection: dict | None) -> str:
+    """Префикс аккаунта модели: явный в имени или активный аккаунт подключения."""
     name = (model or "").strip()
     if name.startswith("litellm_proxy/"):
         name = name[len("litellm_proxy/"):]
     prefixes = [str(a.get("prefix") or "").strip() for a in (connection or {}).get("accounts") or []
                 if isinstance(a, dict)]
-    if re.match(r"^acc\d+/", name) or any(p and name.startswith(p) for p in prefixes):
-        return True
-    try:
-        assert_primary(name)
-    except VaultError:
-        return True
-    return False
+    hit = next((p for p in sorted(prefixes, key=len, reverse=True) if p and name.startswith(p)), None)
+    if hit is not None:
+        return hit
+    from backend.llm_gateway import account_prefix
+
+    return account_prefix(connection)
 
 
 def _is_vault_ref(block) -> bool:
@@ -356,26 +464,73 @@ def _is_vault_ref(block) -> bool:
     return url.startswith("gs://") and "/te-vault/" in url
 
 
-NOTE_SECONDARY = ("[Файл Media Vault модели не передан: он лежит в хранилище ОСНОВНОГО аккаунта, а ответ идёт "
-                  "через другой. Скажи пользователю переключиться на «Основной» и не описывай файл по догадке.]")
+def link_sig(media_obj: str, exp: int) -> str:
+    import hashlib
+    import hmac
+
+    secret = (cfg().get("link_secret") or "").encode()
+    return hmac.new(secret, f"{media_obj}|{exp}".encode(), hashlib.sha256).hexdigest()[:40]
 
 
-def guard_messages(messages, model: str, connection: dict | None):
+def https_for(uri: str) -> str:
+    """gs://bucket/obj → подписанная https-ссылка (GCS V4 или ссылка TaleEngine). Нечем подписать — ''."""
+    m = re.match(r"^gs://([^/]+)/(.+)$", uri or "")
+    if not m:
+        return ""
+    c = cfg()
+    ttl = int(c.get("link_ttl") or 3600)
+    info = _sa_info(c)
+    if info:
+        from backend import gsign
+
+        try:
+            return gsign.signed_url(info, m.group(1), m.group(2), ttl)
+        except Exception as exc:  # noqa: BLE001 — битый ключ: пробуем ссылку TaleEngine
+            log.info("Vault: подписать ссылку GCS не вышло: %s", exc)
+    base = (c.get("public_url") or "").rstrip("/")
+    if base and c.get("link_secret") and m.group(1) == primary_bucket():
+        exp = int(time.time()) + ttl
+        obj = m.group(2)
+        return f"{base}/api/media/pub/{quote(obj, safe='/')}?e={exp}&s={link_sig(obj, exp)}"
+    return ""
+
+
+def wants_https(model: str, connection: dict | None) -> bool:
+    mode = cfg()["delivery"]
+    if mode == "gs":
+        return False
+    if mode == "signed":
+        return True
+    return model_account(model, connection) != (cfg().get("owner_prefix") or "")
+
+
+def has_vault_refs(messages) -> bool:
+    return any(isinstance(m, dict) and isinstance(m.get("content"), list)
+               and any(_is_vault_ref(b) for b in m["content"]) for m in messages or [])
+
+
+def deliver_refs(messages, model: str, connection: dict | None, force: bool = False):
     """
-    Ссылки на файлы Vault (gs://…/te-vault/…) — только в модели основного
-    аккаунта. Для второго аккаунта (и запасной «acc2/…») ссылка заменяется
-    пометкой. Исходный список не меняется.
+    Файлы Vault в запросе: gs:// модели аккаунта-владельца бакета, подписанная
+    https-ссылка — моделям других аккаунтов (или всегда — по настройке / force
+    после 403). Исходный список не меняется.
     """
-    if not _secondary_model(model, connection):
+    if not (force or wants_https(model, connection)) or not has_vault_refs(messages):
         return messages
-    out, changed = [], False
-    for m in messages or []:
+    out = []
+    for m in messages:
         c = m.get("content") if isinstance(m, dict) else None
         if isinstance(c, list) and any(_is_vault_ref(b) for b in c):
-            m = {**m, "content": [{"type": "text", "text": NOTE_SECONDARY} if _is_vault_ref(b) else b for b in c]}
-            changed = True
+            blocks = []
+            for b in c:
+                if _is_vault_ref(b):
+                    url = https_for(b["image_url"]["url"])
+                    if url:
+                        b = {**b, "image_url": {**b["image_url"], "url": url}}
+                blocks.append(b)
+            m = {**m, "content": blocks}
         out.append(m)
-    return out if changed else messages
+    return out
 
 
 # ================================ после перезапуска и уборка ================================
@@ -497,7 +652,6 @@ async def _delete_gcs(uri: str) -> None:
     if not m:
         return
     try:
-        assert_primary(m.group(1))
         token, quota = await _gcs_token()
         headers = {"Authorization": f"Bearer {token}"}
         if quota:

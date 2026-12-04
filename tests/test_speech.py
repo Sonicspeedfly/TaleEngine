@@ -192,7 +192,8 @@ async def test_sweep_removes_orphan_speech(tmp_path, monkeypatch):
 
 def test_settings_per_model_and_text_cleanup():
     s = speech.char_voice({"voice_settings": {"stability": 0.7, "similarity_boost": "x", "style": 2}})["voice_settings"]
-    assert s == {"stability": 0.7, "similarity_boost": 0.8, "style": 1.0, "use_speaker_boost": True}
+    assert s == {"stability": 0.7, "similarity_boost": 0.75, "style": 1.0, "use_speaker_boost": True,
+                 "clone_strength": 0.0}
     assert speech.api_settings("eleven_v3", s)["stability"] == 0.5          # v3 — ступени 0 / 0.5 / 1
     assert set(speech.api_settings("eleven_multilingual_v2", s)) == {"stability", "similarity_boost", "style",
                                                                       "use_speaker_boost"}
