@@ -119,6 +119,7 @@ class ToolContext:
     media: list = field(default_factory=list)            # файлы Vault, созданные в ответе (ролики, монтаж)
     veo_seconds: int = 0                                 # снято Veo в этом ответе
     veo_budget: int | None = None
+    voice: dict | None = None                            # ElevenLabs (2.37.0): ключи и голоса, только на сервере
     calls: list = field(default_factory=list)            # вызовы последнего раунда
     images: list = field(default_factory=list)           # нарисованное в этом ответе
     cache: dict = field(default_factory=dict)            # повтор хода не платит дважды
@@ -136,7 +137,7 @@ class ToolContext:
         if self.studio:
             from backend import studio
 
-            out += studio.specs()
+            out += studio.specs(self)
         return out
 
     async def run(self, calls: list[dict], text: str = "") -> list[dict]:

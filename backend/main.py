@@ -4114,8 +4114,13 @@ async def _start_user_turn(session_id, content, attachments, params, db, reply_t
     # задаче хода (она копирует его при создании) и снимается сразу после.
     vault_ids = set((await db.execute(select(models.MediaItem.id).where(
         models.MediaItem.session_id == session_id, models.MediaItem.status == "stored"))).scalars().all())
+    voice_cfg = None
+    if getattr(params, "studio", False):
+        from backend import voice
+
+        voice_cfg = await voice.load(db)
     tool_tok = chat_tools.bind(chat_tools.ToolContext(
-        session_id=session_id, connection=connection, vault_ids=vault_ids,
+        session_id=session_id, connection=connection, vault_ids=vault_ids, voice=voice_cfg,
         current_images=[_attachment_data_uri(a, a.mime or "image/png") for a in attachments or []
                         if a.type == "image" and not a.media_id and a.data]))
     try:
@@ -5768,6 +5773,45 @@ async def gcp_billing_settings(payload: GcpBillingSettings, user=Depends(current
     conn = await get_connection(db)
     await gcp_billing.save_settings(db, payload.model_dump(), gcp_billing.active_account(conn)["prefix"])
     return await gcp_billing.snapshot(db, conn)
+
+
+# ---------- Озвучка ElevenLabs для Veo Studio (2.37.0) ----------
+# Ключи — в настройках (вкладка «Подключение»), не в .env: можно несколько и
+# переключать активный без перезапуска. Наружу ключ не отдаётся — только «…ab12».
+
+def _voice_admin(user):
+    if user is not None and user.role != "admin":
+        raise HTTPException(403, "Только администратор")
+
+
+@app.get("/api/admin/studio/voice")
+async def studio_voice_get(user=Depends(current_user), db: AsyncSession = Depends(get_session)):
+    from backend import voice
+
+    _voice_admin(user)
+    return voice.public(await voice.load(db))
+
+
+@app.put("/api/admin/studio/voice")
+async def studio_voice_put(payload: dict = Body(...), user=Depends(current_user),
+                           db: AsyncSession = Depends(get_session)):
+    from backend import voice
+
+    _voice_admin(user)
+    return voice.public(await voice.save(db, payload if isinstance(payload, dict) else {}))
+
+
+@app.post("/api/admin/studio/voice/list")
+async def studio_voice_list(user=Depends(current_user), db: AsyncSession = Depends(get_session)):
+    from backend import voice
+
+    _voice_admin(user)
+    try:
+        return {"voices": await voice.list_remote(await voice.load(db))}
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    except Exception as exc:  # noqa: BLE001 — сеть/таймаут
+        raise HTTPException(502, f"ElevenLabs недоступен: {exc}")
 
 
 @app.get("/api/health")

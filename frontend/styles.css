@@ -2543,3 +2543,6 @@ input[type="range"] { width: 100%; margin: 2px 0; box-sizing: border-box; }
 
 /* Veo Studio (2.36.0) */
 .studio-btn .studio-on { font-size: var(--fs-100); margin-left: 3px; font-weight: 600; }
+.voice-row { display: flex; gap: 6px; margin: 4px 0; flex-wrap: wrap; }
+.voice-row input { flex: 1 1 120px; min-width: 0; }
+.voice-row .voice-desc { flex: 2 1 200px; }

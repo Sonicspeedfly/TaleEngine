@@ -101,12 +101,18 @@ _TOOLS = [
 ]
 
 
-def specs() -> list[dict]:
-    return list(_TOOLS)
+def specs(tc=None) -> list[dict]:
+    out = list(_TOOLS)
+    cfg = getattr(tc, "voice", None)
+    if cfg and cfg.get("keys"):
+        from backend import voice
+
+        out.append(voice.tool_spec(cfg.get("voices") or [], cfg.get("model") or "eleven_v3"))
+    return out
 
 
 def names() -> set[str]:
-    return {t["function"]["name"] for t in _TOOLS}
+    return {t["function"]["name"] for t in _TOOLS} | {"tts_speak"}
 
 
 # ================================ общее ================================
@@ -194,6 +200,13 @@ async def run(tc, name: str, args: dict) -> dict:
             return await _timeline(tc, args)
         if name == "ffmpeg_assemble_timeline":
             return await _assemble(tc, args)
+        if name == "tts_speak":
+            from backend import voice
+
+            cfg = getattr(tc, "voice", None)
+            if not cfg or not cfg.get("keys"):
+                raise VaultError("Озвучка ElevenLabs не настроена — ключ добавляется во вкладке «Подключение».")
+            return await voice.speak(tc, args, cfg)
     except asyncio.CancelledError:
         raise
     except Exception as exc:  # noqa: BLE001 — модель узнает причину и скажет человеку

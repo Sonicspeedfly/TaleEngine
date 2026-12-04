@@ -436,6 +436,8 @@ createApp({
       // поэтому скорость считается по приросту символов и честно подписана оценкой.
       ctxStats: null,          // отчёт инспектора: веса блоков, обрезка, память
       liveUsage: null,         // 2.33.0: живые окна лимитов (60 с / 5 ч) по моделям
+      voiceCfg: null,          // 2.37.0: озвучка ElevenLabs (ключи — только «…ab12»)
+      remoteVoices: [],
       ctxBusy: false,
       inspectorOpen: false,
       genStartAt: 0,           // момент отправки
@@ -6868,6 +6870,23 @@ createApp({
       this.connStatus = "Сохранено";
       this.connOk = true;
     },
+    // ---------- Озвучка ElevenLabs (2.37.0) ----------
+    async loadVoiceCfg() {
+      try { this.voiceCfg = await this.api("/admin/studio/voice"); } catch (e) { this.showToast("Озвучка: " + e.message); }
+    },
+    async saveVoiceCfg() {
+      const c = this.voiceCfg;
+      const keys = c.keys.map((k, i) => ({ name: k.name, key: (k.key || "").trim(), index: k.hint ? i : null }));
+      try {
+        this.voiceCfg = await this.api("/admin/studio/voice", { method: "PUT", body: JSON.stringify({
+          keys, active: c.active, voices: c.voices, model: c.model }) });
+        this.showToast("Озвучка сохранена");
+      } catch (e) { this.showToast("Не сохранилось: " + e.message); }
+    },
+    async loadRemoteVoices() {
+      try { this.remoteVoices = (await this.api("/admin/studio/voice/list", { method: "POST" })).voices || []; }
+      catch (e) { this.showToast("Голоса не загрузились: " + e.message); }
+    },
     // ---------- Аккаунты Google (2.25.0) ----------
     activeAccountIndex() {
       const n = (this.connection.accounts || []).length;
@@ -8368,6 +8387,7 @@ createApp({
         this.openMemory("state");
         return;
       }
+      if (tab === "connection" && !this.voiceCfg) this.loadVoiceCfg().catch(() => {});
       if (tab === "memory") {
         this.loadMemStatus();
         this.loadCtxStats();
@@ -9907,6 +9927,37 @@ createApp({
             <button v-if="i > 0" class="btn-danger" @click="removeAccount(i)" :aria-label="'Удалить аккаунт ' + a.name">🗑</button>
           </div>
           <div class="row"><button @click="addAccount">+ Аккаунт</button></div>
+          <div class="hr"></div>
+          <!-- Озвучка ElevenLabs для Veo Studio (2.37.0): ключи и голоса — здесь,
+               без .env и перезапуска. Ключ после сохранения не показывается. -->
+          <h3>🎙 Озвучка ElevenLabs (Veo Studio)</h3>
+          <p class="muted">Ключи API ElevenLabs — можно несколько: кончились символы на одном — отметьте другой. Ключ хранится на сервере и в браузер не возвращается (видно только «…ab12»). Голоса — кто чем говорит: модель студии видит этот список и описания, размечает реплики тегами v3 (<code>[whispers]</code>, <code>[laughs]</code>, <code>[sighs]</code>…) и озвучивает.</p>
+          <div v-if="voiceCfg">
+            <div v-for="(k, i) in voiceCfg.keys" :key="'vk' + i" class="acc-row" :class="{ 'is-active': i === voiceCfg.active }">
+              <label class="check acc-pick"><input type="radio" name="el-key" :checked="i === voiceCfg.active" @change="voiceCfg.active = i" :aria-label="'Активный ключ ' + (k.name || i + 1)" /></label>
+              <input v-model="k.name" placeholder="Название" class="acc-name" :aria-label="'Название ключа ' + (i + 1)" />
+              <input v-model="k.key" type="password" autocomplete="off" :placeholder="k.hint ? k.hint + ' (сохранён; пусто — оставить)' : 'ключ xi-api-key'" class="acc-prefix" :aria-label="'Ключ ' + (i + 1)" />
+              <button class="btn-danger" @click="voiceCfg.keys.splice(i, 1); if (voiceCfg.active >= voiceCfg.keys.length) voiceCfg.active = 0" :aria-label="'Удалить ключ ' + (k.name || i + 1)">🗑</button>
+            </div>
+            <div class="row"><button @click="voiceCfg.keys.push({ name: 'Ключ ' + (voiceCfg.keys.length + 1), key: '' })">+ Ключ</button></div>
+            <label>Модель озвучки
+              <select v-model="voiceCfg.model"><option v-for="m in voiceCfg.models" :key="m" :value="m">{{ m }}</option></select></label>
+            <h4>Голоса</h4>
+            <div v-for="(v, i) in voiceCfg.voices" :key="'vv' + i" class="voice-row">
+              <input v-model="v.name" placeholder="Кто (Джеми, рассказчик…)" :aria-label="'Кто говорит, голос ' + (i + 1)" />
+              <input v-model="v.voice_id" list="el-voices" placeholder="voice_id" :aria-label="'voice_id ' + (i + 1)" />
+              <input v-model="v.description" placeholder="Описание: тембр, возраст, манера" class="voice-desc" :aria-label="'Описание голоса ' + (i + 1)" />
+              <button class="btn-danger" @click="voiceCfg.voices.splice(i, 1)" :aria-label="'Удалить голос ' + (v.name || i + 1)">🗑</button>
+            </div>
+            <datalist id="el-voices"><option v-for="rv in remoteVoices" :key="rv.voice_id" :value="rv.voice_id">{{ rv.name }} — {{ rv.description }}</option></datalist>
+            <div class="row" style="gap:6px; flex-wrap:wrap">
+              <button @click="voiceCfg.voices.push({ name: '', voice_id: '', description: '' })">+ Голос</button>
+              <button @click="loadRemoteVoices" :disabled="!voiceCfg.keys.length">Загрузить голоса из ElevenLabs</button>
+              <button class="btn-primary" @click="saveVoiceCfg">Сохранить озвучку</button>
+            </div>
+            <p v-if="remoteVoices.length" class="muted gcp-small">Загружено голосов: {{ remoteVoices.length }} — выбирайте в поле voice_id.</p>
+          </div>
+          <div v-else class="row"><button @click="loadVoiceCfg">Открыть настройки озвучки</button></div>
           <div class="hr"></div>
           <h3>Запасная модель</h3>
           <p class="muted">Если основная модель не ответила (ошибка провайдера, пустой ответ) — ход можно повторить запасной: автоматически или кнопкой «⚡ запасной моделью» в баннере ошибки.</p>
