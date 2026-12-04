@@ -1396,7 +1396,7 @@ async def inspect_context(
     )
     # Файлы хода: сколько пойдёт ссылкой, сколько целиком и сколько ждёт
     # загрузки в хранилище модели — по мете, данные файлов не читаются.
-    report["files"] = await media_refs.preview(built, params, await get_connection(db), db=db)
+    report["files"] = await media_refs.preview(built, params, llm_gateway.for_task(await get_connection(db), "chat"), db=db)
     report["character"] = character.name
     report["model"] = (params.model if params else "") or ""
     if sess.is_group:
@@ -2310,7 +2310,7 @@ async def edit_message_attachments(
         att_cache_clear()
         media_refs.uploader.sweep_soon()   # копии убранных файлов в хранилище модели — тоже
     if added:
-        media_refs.enqueue_message(added, None, await get_connection(db))
+        media_refs.enqueue_message(added, None, llm_gateway.for_task(await get_connection(db), "chat"))
     return {"attachments": [_att_meta(a) if isinstance(a, dict) else a for a in msg.attachments]}
 
 
@@ -3559,7 +3559,7 @@ async def revise_canvas(
     instruction = (payload.get("instruction") or "").strip()
     if not instruction:
         raise HTTPException(400, "Пустая инструкция")
-    connection = await get_connection(db)
+    connection = llm_gateway.for_task(await get_connection(db), "chat")  # аккаунт задачи «Чат» (2.42.0)
     kind_word = "код" if canvas.kind == "code" else "документ"
     lang = f" (язык: {canvas.language})" if canvas.kind == "code" and canvas.language else ""
 
@@ -3776,7 +3776,7 @@ async def canvas_generate(
         raise HTTPException(400, "Пустой запрос")
 
     character = await db.get(models.Character, sess.character_id)
-    connection = await get_connection(db)
+    connection = llm_gateway.for_task(await get_connection(db), "chat")  # аккаунт задачи «Чат» (2.42.0)
     params = GenerationParams(**(payload.get("params") or {}))
 
     # 1. Сообщение пользователя — в чат как обычно (данные вложений — в blobs).
@@ -3864,7 +3864,7 @@ async def canvas_edit(
     prompt = (payload.get("prompt") or "").strip()
     if not prompt:
         raise HTTPException(400, "Пустой запрос")
-    connection = await get_connection(db)
+    connection = llm_gateway.for_task(await get_connection(db), "chat")  # аккаунт задачи «Чат» (2.42.0)
     params = GenerationParams(**(payload.get("params") or {}))
 
     db.add(models.Message(session_id=session_id, role="user", content=prompt,
@@ -4024,7 +4024,7 @@ async def make_image(
     картинки (аватары и фото из чата, с учётом последней внешности). Генерирует через
     chat-модель (если включено «через чат») или через image_generation.
     """
-    conn = await get_connection(db)
+    conn = llm_gateway.for_task(await get_connection(db), "image")  # аккаунт «Генерации картинок» (2.42.0)
     try:
         prompt, refs = await _build_art_context(db, session_id, payload, conn)
         if conn.get("image_via_chat"):
@@ -4298,7 +4298,8 @@ async def _start_user_turn(session_id, content, attachments, params, db, reply_t
     # Инструменты чата (2.34.0): картинка по ходу ответа. Контекст привязан к
     # задаче хода (она копирует его при создании) и снимается сразу после.
     vault_ids = set((await db.execute(select(models.MediaItem.id).where(
-        models.MediaItem.session_id == session_id, models.MediaItem.status == "stored"))).scalars().all())
+        models.MediaItem.session_id == session_id, models.MediaItem.status == "stored",
+        models.MediaItem.kind != "segment"))).scalars().all())   # временные фрагменты — не файлы чата
     voice_cfg = None
     if getattr(params, "studio", False):
         from backend import voice

@@ -7350,6 +7350,11 @@ createApp({
       this.connection.task_accounts = t;
       try {
         await this.saveConnection();
+        const got = this.taskAccount(key);
+        if (value !== "@active" && got !== value.trim() && got !== value.trim() + "/") {
+          this.showToast("Аккаунт не сохранился: сначала сохраните список аккаунтов (префикс «" + value + "»)");
+          return;
+        }
         const role = this.taskRoles.find((r) => r.key === key);
         const acc = value === "@active" ? "активный аккаунт чата"
           : ((this.connection.accounts || []).find((a) => a.prefix === value) || {}).name || value;

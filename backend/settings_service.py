@@ -84,7 +84,12 @@ def clean_task_accounts(raw, accounts: list[dict]) -> dict:
     out = {}
     for k in TASK_KEYS:
         v = (raw or {}).get(k) if isinstance(raw, dict) else None
-        if isinstance(v, str) and v != "@active" and "".join(v.split()) == v and v in prefixes:
+        if not isinstance(v, str) or v == "@active":
+            continue
+        v = "".join(v.split())
+        if v and not v.endswith("/"):
+            v += "/"   # префикс вписан без «/» — как у активного аккаунта
+        if v in prefixes:
             out[k] = v
     return out
 

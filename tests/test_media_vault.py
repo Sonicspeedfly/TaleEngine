@@ -257,6 +257,10 @@ async def test_fallback_compressed_extract_when_storage_fails(client, tmp_path, 
         assert "сжатой выжимкой" in blocks[0]["text"]
         assert blocks[1]["image_url"]["url"].startswith("data:video/mp4;base64,")
         assert blocks[1]["image_url"]["format"] == "video/mp4"
+        # Неудача недавно — файл не гонится через прокси снова на каждый запрос.
+        n = len(calls)
+        await media_vault.resolve_refs(msgs, "gemini-pro", conn, wait=5)
+        assert len(calls) == n
         # Выжимка не влезает — пометка, а не ошибка хода.
         monkeypatch.setattr(media_vault, "INLINE_FALLBACK_MB", 0.0001)
         monkeypatch.setattr(media_vault.compressed_extract, "__defaults__", (0.0001,))
@@ -328,6 +332,50 @@ def test_chunk_over_limit_rejected_before_reading(client, vault):
     assert client.get(f"/api/media/upload/{mid}").json()["received"] == 0
 
 
+@pytest.mark.asyncio
+async def test_non_storage_id_is_deleted_not_orphaned(tmp_path, monkeypatch):
+    calls = []
+
+    async def create(route, file, timeout):
+        file[1].read()
+        return SimpleNamespace(id="file-abc", bytes=3)
+
+    async def delete(route, fid):
+        calls.append(("delete", route.alias, fid))
+        return True
+    monkeypatch.setattr(media_refs, "_create_file", create)
+    monkeypatch.setattr(media_refs, "_delete_remote", delete)
+    f = tmp_path / "a.mp4"
+    f.write_bytes(b"abc")
+    conn = {"use_proxy": True, "base_url": "http://p:4000", "default_model": "gpt-x", "accounts": ACCOUNTS}
+    with pytest.raises(media_vault.StorageUnavailable):
+        await media_vault.put_file(str(f), "video/mp4", "a.mp4", "sis/", conn)
+    assert calls == [("delete", "sis/gpt-x", "file-abc")]
+
+    async def short(route, file, timeout):
+        file[1].read()
+        return SimpleNamespace(id=media_refs.encode_file_id("gs://b/a.mp4", route.alias), bytes=2)
+    monkeypatch.setattr(media_refs, "_create_file", short)
+    with pytest.raises(media_vault.VaultError, match="неполная"):
+        await media_vault.put_file(str(f), "video/mp4", "a.mp4", "", conn)
+
+
+def test_tag_reports_how_file_was_delivered():
+    meta = {"type": "video", "name": "a", "media_id": "0123456789abcdef", "size": 1, "uri": "vault://0123456789abcdef"}
+    assert "показан тебе целиком" in media_vault.vault_tag(meta)
+    assert "сжатой выжимкой" in media_vault.vault_tag({**meta, "delivered": "extract"})
+    assert "НЕ передавался" in media_vault.vault_tag({**meta, "delivered": "none"})
+
+
+def test_files_api_copy_expires():
+    import time
+
+    item = SimpleNamespace(gcs_uris={"": {"status": "ready", "uri": "https://x/v1beta/files/a", "family": "files_api",
+                                          "at": time.time() - 47 * 3600},
+                                     "sis/": {"status": "failed", "at": time.time(), "permanent": True}})
+    assert media_vault.copy_uri(item, "") == "" and not media_vault.retry_due(item, "sis/")
+
+
 def test_tag_without_uri_says_not_seen():
     tag = media_vault.vault_tag({"type": "audio", "name": "z.mp3", "media_id": "0123456789abcdef", "size": 1})
     assert "НЕ передавался" in tag and "показан тебе целиком" not in tag
@@ -358,10 +406,18 @@ async def test_sweep_removes_abandoned_and_unused(client, vault):
 
     async def fake_delete(copy):
         deleted.append(copy["uri"])
+        return copy["uri"] != "gs://keep/u.mp4"
     with patch.object(media_vault, "_delete_copy", new=fake_delete):
         assert await media_vault.sweep(time.time() + 3 * 24 * 3600) >= 2
     # Копии удалённого файла — из хранилищ ВСЕХ аккаунтов, через их прокси.
     assert {"gs://main-files/u.mp4", "gs://sis-files/u.mp4"} <= set(deleted)
+    # Копию удалить не вышло — строка и файл остаются до следующей уборки (не сиротим копию).
+    keep = _upload(client, sid)
+    await _set_copy(keep, "", "gs://keep/u.mp4")
+    with patch.object(media_vault, "_delete_copy", new=fake_delete):
+        await media_vault.sweep(time.time() + 3 * 24 * 3600)
+    async with AsyncSessionLocal() as db:
+        assert await db.get(models.MediaItem, keep) is not None
     async with AsyncSessionLocal() as db:
         assert await db.get(models.MediaItem, used) is not None
         assert await db.get(models.MediaItem, unused) is None and await db.get(models.MediaItem, abandoned) is None

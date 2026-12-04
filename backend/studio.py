@@ -158,7 +158,8 @@ async def _items(tc) -> dict:
 
     async with AsyncSessionLocal() as db:
         rows = (await db.execute(select(models.MediaItem).where(
-            models.MediaItem.session_id == tc.session_id, models.MediaItem.status == "stored"))).scalars().all()
+            models.MediaItem.session_id == tc.session_id, models.MediaItem.status == "stored",
+            models.MediaItem.kind != "segment"))).scalars().all()   # временные фрагменты и копии проверки — не файлы чата
     return {r.id: r for r in rows}
 
 

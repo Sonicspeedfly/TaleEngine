@@ -38,7 +38,7 @@ def test_task_accounts_saved_hot_and_cleaned(client):
     try:
         base = {**saved, "accounts": CONN["accounts"]}
         r = client.put("/api/settings/connection", json={**base, "task_accounts": {
-            "veo": "sis/", "image": "", "music": "@active", "bogus": "sis/", "voice": "ghost/"},
+            "veo": " sis ", "image": "", "music": "@active", "bogus": "sis/", "voice": "ghost/"},
             "pdf_chrome": "/opt/chrome"}).json()
         assert r["task_accounts"] == {"veo": "sis/", "image": ""} and r["pdf_chrome"] == "/opt/chrome"
         # поле не прислали — выбор не стирается

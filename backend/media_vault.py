@@ -57,6 +57,10 @@ class VaultError(Exception):
     """Ошибка, которую можно показать человеку как есть."""
 
 
+class StorageUnavailable(VaultError):
+    """Хранилища у аккаунта нет (нет прокси, у модели не задан бакет) — повтор не скоро."""
+
+
 # ================================ где лежит ================================
 
 def media_dir() -> str:
@@ -148,7 +152,12 @@ def vault_tag(meta: dict) -> str:
     size_mb = (meta.get("size") or 0) / 1024 / 1024
     tag = (f"[{icon} Media Vault #{meta.get('media_id')} | type={kind} | \"{meta.get('name') or 'файл'}\" | "
            f"duration={fmt_duration(meta.get('duration_ms'))} | size={size_mb:.1f}MB")
-    if meta.get("uri"):
+    how = meta.get("delivered") or "ref"
+    if meta.get("uri") and how == "extract":
+        return tag + " — в том сообщении файл был показан тебе только сжатой выжимкой (низкое разрешение, " \
+                     "1 кадр/с): мелкие детали ты мог не разобрать. Нужна точность — вызови " \
+                     "media_inspect_segment(media_id, start_offset, end_offset). Не выдумывай того, чего не разобрал]"
+    if meta.get("uri") and how == "ref":
         return tag + " — файл был показан тебе целиком в том сообщении, где его прислали; содержимое " \
                      "помни по своему разбору. Нужна точность — вызови media_inspect_segment(media_id, " \
                      "start_offset, end_offset) и пересмотри/переслушай нужный отрезок. Не выдумывай того, " \
@@ -232,8 +241,8 @@ async def put_file(path: str, mime: str, name: str, prefix: str, connection: dic
     conn = connection if connection is not None else await _connection()
     route = route_of(prefix, conn)
     if route is None:
-        raise VaultError("Нет LiteLLM-прокси («Подключение» → адрес прокси) — копию в хранилище "
-                         "аккаунта сделать нечем.")
+        raise StorageUnavailable("Нет LiteLLM-прокси («Подключение» → адрес прокси) — копию в хранилище "
+                                 "аккаунта сделать нечем.")
     size = os.path.getsize(path)
     with open(path, "rb") as fh:
         resp = await media_refs._create_file(
@@ -241,19 +250,64 @@ async def put_file(path: str, mime: str, name: str, prefix: str, connection: dic
             media_refs._upload_timeout(size))
     file_id = str(getattr(resp, "id", "") or "")
     uri = media_refs.decode_file_id(file_id)
+    got = int(getattr(resp, "bytes", 0) or 0)
+    problem = None
     if not media_refs.family_of(uri):
-        raise VaultError(f"Прокси не вернул ссылку на копию (id «{file_id[:80]}»): у модели {route.alias} "
-                         "в config.yaml прокси не задано хранилище файлов (gcs_bucket_name).")
-    return {"uri": uri, "file_id": file_id, "alias": route.alias}
+        problem = StorageUnavailable(f"Прокси не вернул ссылку на копию (id «{file_id[:80]}»): у модели "
+                                     f"{route.alias} в config.yaml прокси не задано хранилище файлов "
+                                     "(gcs_bucket_name).")
+    elif got and got != size:
+        problem = VaultError(f"Хранилище приняло {got} байт из {size} — копия неполная")
+    if problem is not None:
+        if file_id:
+            try:   # загруженное, но непригодное — не оставляем сиротой в хранилище
+                await media_refs._delete_remote(route, file_id)
+            except Exception:  # noqa: BLE001
+                pass
+        raise problem
+    return {"uri": uri, "file_id": file_id, "alias": route.alias, "family": media_refs.family_of(uri),
+            "at": time.time()}
 
 
 def copies(item) -> dict:
     return dict(item.gcs_uris or {}) if isinstance(item.gcs_uris, dict) else {}
 
 
+FILES_API_TTL = 46 * 3600     # файлы Gemini Files API живут 48 ч — берём с запасом
+RETRY_AFTER_S = 10 * 60       # не вышла копия — новая попытка не раньше чем через 10 минут
+RETRY_PERMANENT_S = 6 * 3600  # хранилища нет вовсе (нет прокси, бакета) — через 6 часов
+
+
 def copy_uri(item, prefix: str) -> str:
     c = copies(item).get(prefix or "")
-    return c.get("uri", "") if isinstance(c, dict) and c.get("status") == "ready" else ""
+    if not (isinstance(c, dict) and c.get("status") == "ready"):
+        return ""
+    if c.get("family") == "files_api" and time.time() - float(c.get("at") or 0) > FILES_API_TTL:
+        return ""   # копия Files API истекает — сделаем новую
+    return c.get("uri", "")
+
+
+def retry_due(item, prefix: str) -> bool:
+    """Можно ли снова пробовать копию для аккаунта (после неудачи — с паузой)."""
+    c = copies(item).get(prefix or "")
+    if not (isinstance(c, dict) and c.get("status") == "failed"):
+        return True
+    wait = RETRY_PERMANENT_S if c.get("permanent") else RETRY_AFTER_S
+    return time.time() - float(c.get("at") or 0) >= wait
+
+
+_locks: dict = {}
+
+
+def _lock(media_id: str) -> asyncio.Lock:
+    """Замок на запись gcs_uris одного файла (копии разных аккаунтов не затирают друг друга)."""
+    key = (media_id, id(asyncio.get_running_loop()))
+    lk = _locks.get(key)
+    if lk is None:
+        if len(_locks) > 2000:
+            _locks.clear()
+        lk = _locks[key] = asyncio.Lock()
+    return lk
 
 
 def _task_key(media_id: str, prefix: str) -> str:
@@ -267,9 +321,9 @@ async def upload_copy(media_id: str, prefix: str, first: bool = False) -> None:
 
     conn = await _connection()
     async with _copy_sem:
-        async with AsyncSessionLocal() as db:
+        async with _lock(media_id), AsyncSessionLocal() as db:
             item = await db.get(models.MediaItem, media_id)
-            if item is None or item.status != "stored" or copy_uri(item, prefix):
+            if item is None or item.status != "stored" or copy_uri(item, prefix) or not retry_due(item, prefix):
                 return
             path, mime, name = item.path, item.mime, item.name
             item.gcs_uris = {**copies(item), prefix: {"status": "uploading"}}
@@ -277,7 +331,7 @@ async def upload_copy(media_id: str, prefix: str, first: bool = False) -> None:
                 item.gcs_status, item.gcs_error = "uploading", ""
             await db.commit()
         _progress[media_id] = 0.0
-        got, error = {}, ""
+        got, error, permanent = {}, "", False
         try:
             got = await put_file(path, mime, name, prefix, conn, progress_key=media_id)
         except asyncio.CancelledError:
@@ -286,16 +340,18 @@ async def upload_copy(media_id: str, prefix: str, first: bool = False) -> None:
             from backend.media_refs import _error_text, _short_error
 
             error = _short_error(_error_text(exc))[:500] or type(exc).__name__
+            permanent = isinstance(exc, StorageUnavailable)
             log.warning("Vault %s: копия для аккаунта «%s» не удалась: %s", media_id, prefix or "основной", error)
         finally:
             _progress.pop(media_id, None)
-        async with AsyncSessionLocal() as db:
+        async with _lock(media_id), AsyncSessionLocal() as db:
             item = await db.get(models.MediaItem, media_id)
             if item is None:
                 if got:
                     await _delete_copy(got)   # файл удалили, пока он грузился
                 return
-            entry = {**got, "status": "ready"} if got else {"status": "failed", "error": error}
+            entry = {**got, "status": "ready"} if got else {"status": "failed", "error": error, "at": time.time(),
+                                                           "permanent": permanent}
             item.gcs_uris = {**copies(item), prefix: entry}
             if item.gcs_status in ("", "uploading", "failed"):
                 item.gcs_status = "ready" if got else "failed"
@@ -446,6 +502,23 @@ async def compressed_extract(path: str, kind: str, duration_ms: int | None,
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg or not path or not os.path.exists(path):
         return None
+    key = (path, kind, float(limit_mb))
+    hit = _extract_cache.get(key)
+    if hit and time.time() - hit[0] < EXTRACT_TTL_S:
+        return hit[1]   # повтор хода, круг инструментов, запасная модель — без нового кодирования
+    got = await _extract(ffmpeg, path, kind, duration_ms, limit_mb)
+    if len(_extract_cache) >= 2:
+        _extract_cache.pop(next(iter(_extract_cache)))
+    _extract_cache[key] = (time.time(), got)
+    return got
+
+
+EXTRACT_TTL_S = 10 * 60
+_extract_cache: dict = {}
+
+
+async def _extract(ffmpeg: str, path: str, kind: str, duration_ms: int | None,
+                   limit_mb: float) -> tuple[str, str] | None:
     sec = max(1.0, (duration_ms or 0) / 1000 or 60.0)
     budget_kbps = int(limit_mb * 8 * 1024 * 0.92 / sec)   # всё, что влезает в лимит
     out = os.path.join(media_dir(), "tmp", f"fb-{uuid.uuid4().hex[:12]}" + (".mp4" if kind == "video" else ".mp3"))
@@ -460,10 +533,12 @@ async def compressed_extract(path: str, kind: str, duration_ms: int | None,
                 "-c:a", "aac", "-ac", "1", "-b:a", f"{audio_k}k", out]
         mime = "video/mp4"
     else:
-        ak = max(16, min(64, budget_kbps))
-        if budget_kbps < 16:
+        if budget_kbps < 8:
             return None
-        args = [ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-i", path, "-vn", "-ac", "1",
+        ak = min(64, budget_kbps)
+        # MPEG-1 Layer III не ниже 32k: на меньшем битрейте — MPEG-2 (16 кГц), он умеет от 8k.
+        rate = "22050" if ak >= 32 else "16000"
+        args = [ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-i", path, "-vn", "-ac", "1", "-ar", rate,
                 "-c:a", "libmp3lame", "-b:a", f"{ak}k", out]
         mime = "audio/mpeg"
     try:
@@ -471,9 +546,14 @@ async def compressed_extract(path: str, kind: str, duration_ms: int | None,
                                                     stderr=asyncio.subprocess.PIPE)
         try:
             await asyncio.wait_for(proc.communicate(), 300)
-        except asyncio.TimeoutError:
-            proc.kill()
-            return None
+        except BaseException as exc:  # таймаут или отмена хода — ffmpeg не оставляем работать
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+            if isinstance(exc, asyncio.TimeoutError):
+                return None
+            raise
         if proc.returncode != 0 or not os.path.exists(out) or os.path.getsize(out) > limit_mb * 1024 * 1024:
             return None
         with open(out, "rb") as fh:
@@ -488,16 +568,17 @@ async def compressed_extract(path: str, kind: str, duration_ms: int | None,
             pass
 
 
-async def _deliver(item, prefix: str, wait: float) -> list[dict]:
-    """Блоки запроса для файла Vault модели аккаунта prefix."""
+async def _deliver(item, prefix: str, wait: float) -> tuple[list[dict], str]:
+    """Блоки запроса для файла Vault модели аккаунта prefix и как он ушёл: ref / extract / none."""
     from backend.media_refs import ref_block
 
     name = item.name if item is not None else "файл"
     if item is None or item.status != "stored" or not item.path or not os.path.exists(item.path):
-        return [_note(name, "файл удалён с сервера")]
+        return [_note(name, "файл удалён с сервера")], "none"
     uri = copy_uri(item, prefix)
-    if not uri and wait > 0:
+    if not uri and wait > 0 and retry_due(item, prefix):
         # Копии в хранилище этого аккаунта ещё нет — догружаем через его прокси.
+        # Недавно не вышло — не гоним файл снова на каждый запрос (пауза в retry_due).
         task = start_copy(item.id, prefix)
         try:
             await asyncio.wait_for(asyncio.shield(task), wait)
@@ -510,9 +591,11 @@ async def _deliver(item, prefix: str, wait: float) -> list[dict]:
 
         async with AsyncSessionLocal() as db:
             fresh = await db.get(models.MediaItem, item.id)
-            uri = copy_uri(fresh, prefix) if fresh is not None else ""
+        if fresh is not None:
+            item = fresh
+            uri = copy_uri(item, prefix)
     if uri:
-        return [ref_block(uri, item.mime or "video/mp4")]
+        return [ref_block(uri, item.mime or "video/mp4")], "ref"
     # Запасной путь: сжатая выжимка данными — ход не стоит из-за хранилища.
     kind = "video" if (item.kind == "video" or (item.mime or "").startswith("video/")) else "audio"
     got = await compressed_extract(item.path, kind, item.duration_ms)
@@ -522,10 +605,42 @@ async def _deliver(item, prefix: str, wait: float) -> list[dict]:
         note = {"type": "text", "text": f"[«{item.name or 'файл'}» передан сжатой выжимкой (низкое разрешение, "
                                         "1 кадр/с): мелкие детали могут быть не видны]"}
         if kind == "video":
-            return [note, {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}", "format": mime}}]
-        return [note, {"type": "input_audio", "input_audio": {"data": b64, "format": "mp3"}}]
+            return [note, {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}",
+                                                                "format": mime}}], "extract"
+        return [note, {"type": "input_audio", "input_audio": {"data": b64, "format": "mp3"}}], "extract"
     err = ((copies(item).get(prefix) or {}).get("error") or "")[:200]
-    return [_note(name, "копия в хранилище аккаунта не готова" + (f" ({err})" if err else ""))]
+    return [_note(name, "копия в хранилище аккаунта не готова" + (f" ({err})" if err else ""))], "none"
+
+
+async def _mark_delivery(item, how: str) -> None:
+    """
+    Как файл ушёл модели — в мету вложения его сообщения: по ней тег в
+    следующих ходах честно скажет «видела целиком», «видела выжимку» или «не видела».
+    """
+    if item is None or item.kind == "segment":
+        return
+    from sqlalchemy import String, cast, select
+
+    from backend import models
+    from backend.database import AsyncSessionLocal
+
+    try:
+        async with AsyncSessionLocal() as db:
+            rows = (await db.execute(select(models.Message).where(
+                models.Message.session_id == item.session_id,
+                cast(models.Message.attachments, String).like(f"%{item.id}%")))).scalars().all()
+            changed = False
+            for m in rows:
+                atts, dirty = list(m.attachments or []), False
+                for i, a in enumerate(atts):
+                    if isinstance(a, dict) and a.get("media_id") == item.id and a.get("delivered", "ref") != how:
+                        atts[i], dirty = {**a, "delivered": how}, True
+                if dirty:
+                    m.attachments, changed = atts, True
+            if changed:
+                await db.commit()
+    except Exception:  # noqa: BLE001 — пометка для тега не стоит сорванного хода
+        log.info("Vault %s: не записал, как файл ушёл модели", item.id)
 
 
 async def resolve_refs(messages, model: str, connection: dict | None, wait: float | None = None):
@@ -540,12 +655,14 @@ async def resolve_refs(messages, model: str, connection: dict | None, wait: floa
     from backend.database import AsyncSessionLocal
 
     prefix = model_account(model, connection)
-    ids = {vault_ref_id(b) for m in messages if isinstance(m, dict) and isinstance(m.get("content"), list)
-           for b in m["content"]} - {""}
+    ids = sorted({vault_ref_id(b) for m in messages if isinstance(m, dict) and isinstance(m.get("content"), list)
+                  for b in m["content"]} - {""})
     async with AsyncSessionLocal() as db:
         items = {i: await db.get(models.MediaItem, i) for i in ids}
     wait = MIRROR_WAIT_S if wait is None else wait
-    got = dict(zip(ids, await asyncio.gather(*(_deliver(items[i], prefix, wait) for i in ids))))
+    res = dict(zip(ids, await asyncio.gather(*(_deliver(items[i], prefix, wait) for i in ids))))
+    for i in ids:
+        await _mark_delivery(items[i], res[i][1])
     out = []
     for m in messages:
         c = m.get("content") if isinstance(m, dict) else None
@@ -553,7 +670,7 @@ async def resolve_refs(messages, model: str, connection: dict | None, wait: floa
             blocks = []
             for b in c:
                 mid = vault_ref_id(b)
-                blocks.extend(got[mid] if mid else [b])
+                blocks.extend(res[mid][0] if mid else [b])
             m = {**m, "content": blocks}
         out.append(m)
     return out
@@ -633,6 +750,7 @@ async def sweep(now_ts: float | None = None) -> int:
 
     now_dt = datetime.utcfromtimestamp(now_ts) if now_ts else datetime.utcnow()
     removed = 0
+    doomed: list[tuple[str, str, list]] = []
     async with AsyncSessionLocal() as db:
         items = (await db.execute(select(models.MediaItem))).scalars().all()
         for item in items:
@@ -663,34 +781,49 @@ async def sweep(now_ts: float | None = None) -> int:
                 stale = used is None
             if not stale or _pending(item.id):
                 continue
-            for c in copies(item).values():
-                if isinstance(c, dict) and c.get("file_id"):
-                    await _delete_copy(c)
-            for path in (item.path, part_path(item.id)):
-                try:
-                    if path and os.path.exists(path):
-                        os.remove(path)
-                except OSError:
-                    pass
-            await db.delete(item)
-            removed += 1
-        await db.commit()
+            doomed.append((item.id, item.path, list(copies(item).values())))
+    # Копии — через прокси уже вне транзакции (сеть не держит базу); строку
+    # убираем, только когда удалены все копии: иначе — до следующей уборки.
+    for mid, path, cps in doomed:
+        ok = True
+        for c in cps:
+            if isinstance(c, dict) and c.get("file_id"):
+                ok = await _delete_copy(c) and ok
+        if not ok:
+            continue
+        for fp in (path, part_path(mid)):
+            try:
+                if fp and os.path.exists(fp):
+                    os.remove(fp)
+            except OSError:
+                pass
+        async with AsyncSessionLocal() as db:
+            row = await db.get(models.MediaItem, mid)
+            if row is not None:
+                await db.delete(row)
+                await db.commit()
+                removed += 1
     if removed:
         log.info("Vault: убрано файлов: %s", removed)
     return removed
 
 
-async def _delete_copy(copy: dict) -> None:
-    """Удалить копию из хранилища аккаунта — через тот же прокси, что её загрузил."""
+async def _delete_copy(copy: dict) -> bool:
+    """
+    Удалить копию из хранилища аккаунта — через тот же прокси, что её загрузил.
+    True — дело сделано (или удалить её нельзя в принципе), False — повторить позже.
+    """
     from backend import media_refs
 
     try:
         conn = await _connection()
         route = media_refs.route_for(None, conn, model=copy.get("alias") or "")
-        if route is not None and copy.get("file_id"):
-            await media_refs._delete_remote(route, copy["file_id"])
-    except Exception:  # noqa: BLE001 — не удалилось сейчас — останется в хранилище
+        if route is None or not copy.get("file_id"):
+            return True   # прокси больше нет — удалять нечем и незачем ждать
+        return bool(await media_refs._delete_remote(route, copy["file_id"]))
+    except Exception:  # noqa: BLE001 — не удалилось сейчас — попробуем в следующую уборку
         log.info("Vault: копию %s удалить не удалось", copy.get("uri"))
+        return False
 
 
 # ================================ фрагмент (media_inspect_segment) ================================
