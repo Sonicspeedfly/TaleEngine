@@ -553,11 +553,12 @@ createApp({
       voiceTest: { busy: false, audio: "", script: "" },         // 2.33.0: живые окна лимитов (60 с / 5 ч) по моделям
       voiceCfg: null,          // 2.37.0: озвучка ElevenLabs (ключи — только «…ab12»)
       vaultCfg: null,          // 2.41.0: хранилище Media Vault (ключ сервисного аккаунта не приходит)
+      voiceCustom: false,      // выбрана «Своя модель (ID)»: поле не исчезает, пока ID совпадает с готовым
       vaultJson: "",
       vaultClearJson: false,
       modelsLoading: false,
       routingRoles: [
-        { key: "studio_model", label: "🧠 Мозг и аналитика Studio (чтение медиа, таймкоды, планирование)", ph: "@chat — текущая модель чата" },
+        { key: "studio_model", label: "🧠 Мозг и аналитика Studio (чтение медиа, таймкоды, планирование; без префикса — на активном аккаунте, как модель чата)", ph: "@chat — текущая модель чата" },
         { key: "veo_model", label: "🎬 Генерация видео (Veo)", ph: "veo-3.1-fast-generate-001" },
         { key: "image_model", label: "🎨 Картинки и правка (чат + Canvas)", ph: "модель артов из настроек выше" },
         { key: "music_model", label: "🎵 Музыка (Lyria)", ph: "lyria-002" },
@@ -7429,7 +7430,7 @@ createApp({
     },
     // Модель озвучки из «Подключения» и её семейство: v4 / v3 / v2 (2.41.0).
     elModelNow() {
-      return this.elModel || (this.voiceCfg && this.voiceCfg.model) || "eleven_v4";
+      return (this.voiceCfg && this.voiceCfg.model) || this.elModel || "eleven_v4";
     },
     elFamily() {
       const m = this.elModelNow();
@@ -10666,12 +10667,12 @@ createApp({
             </div>
             <div class="row"><button @click="voiceCfg.keys.push({ name: 'Ключ ' + (voiceCfg.keys.length + 1), key: '' })">+ Ключ</button></div>
             <label>Модель озвучки
-              <select :value="voiceCfg.models.includes(voiceCfg.model) ? voiceCfg.model : '__custom'"
-                      @change="voiceCfg.model = $event.target.value === '__custom' ? '' : $event.target.value">
+              <select :value="voiceCustom || !voiceCfg.models.includes(voiceCfg.model) ? '__custom' : voiceCfg.model"
+                      @change="voiceCustom = $event.target.value === '__custom'; if (!voiceCustom) voiceCfg.model = $event.target.value">
                 <option v-for="m in voiceCfg.models" :key="m" :value="m">{{ voiceModelLabel(m) }}</option>
                 <option value="__custom">Своя модель (ID)…</option>
               </select></label>
-            <input v-if="!voiceCfg.models.includes(voiceCfg.model)" v-model.trim="voiceCfg.model"
+            <input v-if="voiceCustom || !voiceCfg.models.includes(voiceCfg.model)" v-model.trim="voiceCfg.model"
                    placeholder="ID модели ElevenLabs, например eleven_v4_preview" aria-label="Своя модель озвучки" />
             <p class="field-hint">Готовый голос любой модели проходит мастеринг ffmpeg: срез гула, мягкая компрессия,
               выравнивание громкости по фразам, итог −16 LUFS.</p>

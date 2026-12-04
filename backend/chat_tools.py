@@ -351,11 +351,17 @@ def pick_model(requested, connection: dict | None) -> str:
     """
     from backend import llm_gateway
 
+    from backend.studio import split_prefix
+
+    conf = (llm_gateway.role_value(connection, "image_model") or str((connection or {}).get("image_model") or "")
+            or DEFAULT_IMAGE_MODEL).strip()
     req = str(requested or "").strip()
     if req and ("image" in req or "banana" in req or "imagen" in req):
-        return req
-    return (llm_gateway.role_value(connection, "image_model") or str((connection or {}).get("image_model") or "")
-            or DEFAULT_IMAGE_MODEL).strip()
+        # Модель чата назвала свою модель картинок без аккаунта — аккаунт берём из настройки.
+        if "/" in req:
+            return req   # аккаунт или путь провайдера уже в имени
+        return split_prefix(conf, connection)[0] + req
+    return conf
 
 
 async def _download(url: str) -> str:

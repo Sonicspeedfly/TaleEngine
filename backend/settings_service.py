@@ -84,6 +84,8 @@ def clean_routing(raw) -> dict:
     out = {}
     for k in ROUTING_ROLES:
         v = "".join(str((raw or {}).get(k) or "").split())[:120] if isinstance(raw, dict) else ""
+        if v == "@chat" and k in ("veo_model", "image_model", "music_model"):
+            continue   # «модель чата» Veo, картинками и музыкой не бывает — значит, по умолчанию
         if v:
             out[k] = v
     return out

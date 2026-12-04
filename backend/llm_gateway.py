@@ -578,8 +578,9 @@ def route_role(connection: Optional[dict], role: str, chat_model: str = "", fast
     v = role_value(conn, role)
     chat = (chat_model or conn.get("default_model") or settings.DEFAULT_MODEL or "").strip()
     if not v and fast_default:
+        # Быстрая модель по умолчанию — как у памяти: на активном аккаунте.
         fast = (conn.get("summary_model") or "").strip()
-        return (explicit_route(conn, fast), fast) if fast else (dict(conn), chat)
+        return dict(conn), (fast or chat)
     if not v or v == CHAT:
         return dict(conn), chat
     return explicit_route(conn, v), v

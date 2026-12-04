@@ -215,8 +215,8 @@ async def test_multi_section_draft_parallel_on_primary(tc, monkeypatch):
         {"heading": "Введение", "instructions": "актуальность"}, {"heading": "Глава 1. Теория", "instructions": "обзор"},
         {"heading": "Глава 2. Практика", "instructions": "эксперимент"}])
     assert r["ok"] and [s["heading"] for s in r["sections"]] == ["Введение", "Глава 1. Теория", "Глава 2. Практика"]
-    # Быстрая модель из подключения — ровно как задана (с префиксом — на том аккаунте), 2.41.0.
-    assert all(c["model"] == "acc2/gemini-flash" and c["prefix"] == "" for c in calls) and len(calls) == 3
+    # Быстрая модель из подключения — как у памяти (2.41.0): имя с префиксом уходит на свой аккаунт.
+    assert all(c["model"] == "acc2/gemini-flash" for c in calls) and len(calls) == 3
     async with AsyncSessionLocal() as db:
         c = await db.get(models.Canvas, doc)
     assert c.content.count("## Введение") == 1 and "Текст раздела «Введение»" in c.content

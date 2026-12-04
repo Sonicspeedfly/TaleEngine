@@ -2900,7 +2900,9 @@ async def vault_public_link(obj: str, request: Request, e: int = 0, s: str = "",
     import hmac
     import time as _t
 
-    if e < int(_t.time()) or not s or not hmac.compare_digest(s, media_vault.link_sig(obj, e)):
+    sig = media_vault.link_sig(obj, e)
+    if (e < int(_t.time()) or not sig or not re.fullmatch(r"[0-9a-f]{40}", s or "")
+            or not hmac.compare_digest(s, sig) or not media_vault.PUB_OBJ_RE.match(obj) or ".." in obj):
         raise HTTPException(403, "Ссылка недействительна или истекла")
     m = re.match(r"^te-vault/([a-f0-9]{16})\.[a-z0-9]{1,6}$", obj)
     item = await db.get(models.MediaItem, m.group(1)) if m else None
@@ -4391,13 +4393,14 @@ async def _start_user_turn(session_id, content, attachments, params, db, reply_t
     tc_new.owner_id = int(sess.owner_id or 0)
     tc_new.chat_model = _effective_model(params, connection)
     # «Мозг» Veo Studio (2.41.0): в ходе со Студией отвечает модель из
-    # «Маршрутизации задач» (по умолчанию — модель чата), на своём аккаунте.
+    # «Маршрутизации задач» (по умолчанию — модель чата). Как и модель чата, она
+    # идёт на активный аккаунт, а с префиксом в имени — на свой. Подключение
+    # хода не подменяется: запасная модель и повторы остаются на том же аккаунте.
     gen_params, gen_conn = params, connection
     if getattr(params, "studio", False):
         brain = llm_gateway.role_value(connection, "studio_model")
         if brain and brain != llm_gateway.CHAT:
             gen_params = params.model_copy(update={"model": brain})
-            gen_conn = llm_gateway.explicit_route(connection, brain)
     tool_tok = chat_tools.bind(tc_new)
     try:
         await generation_manager.start(

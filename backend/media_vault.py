@@ -109,6 +109,7 @@ def max_bytes() -> int:
 # ================================ настройки хранилища ================================
 
 SETTINGS_KEY = "vault"
+SECRET_KEY = "vault_link_secret"
 DELIVERY = ("auto", "gs", "signed")
 DEFAULT_CFG = {"bucket": "", "creds_path": "", "creds_json": "", "owner_prefix": "", "delivery": "auto",
                "public_url": "", "link_secret": "", "link_ttl": 3600}
@@ -130,17 +131,33 @@ async def load_settings(db=None) -> dict:
         row = await d.get(AppSetting, SETTINGS_KEY)
         return row.value if row and isinstance(row.value, dict) else None
 
+    async def _secret(d) -> str:
+        """Секрет подписи ссылок — свой, отдельно от настроек и всегда есть (создаётся при первом старте)."""
+        row = await d.get(AppSetting, SECRET_KEY)
+        val = row.value.get("secret") if row and isinstance(row.value, dict) else ""
+        if not val or len(val) < 32:
+            val = uuid.uuid4().hex + uuid.uuid4().hex
+            if row is None:
+                d.add(AppSetting(key=SECRET_KEY, value={"secret": val}))
+            else:
+                row.value = {"secret": val}
+            await d.commit()
+        return val
+
     if db is None:
         from backend.database import AsyncSessionLocal
 
         async with AsyncSessionLocal() as d:
             raw = await _read(d)
+            secret = await _secret(d)
     else:
         raw = await _read(db)
+        secret = await _secret(db)
     _cfg.clear()
     if raw:
         _cfg.update({k: raw[k] for k in DEFAULT_CFG if k in raw})
         _cfg["_saved"] = True
+    _cfg["link_secret"] = secret
     return cfg()
 
 
@@ -183,9 +200,7 @@ async def save_settings(db, data: dict) -> dict:
         new["creds_json"] = js.strip()
     if data.get("clear_creds_json"):
         new["creds_json"] = ""
-    if not new.get("link_secret"):
-        new["link_secret"] = uuid.uuid4().hex + uuid.uuid4().hex
-    value = {k: new[k] for k in DEFAULT_CFG}
+    value = {k: new[k] for k in DEFAULT_CFG if k != "link_secret"}   # секрет ссылок — отдельно
     row = await db.get(AppSetting, SETTINGS_KEY)
     if row is None:
         db.add(AppSetting(key=SETTINGS_KEY, value=value))
@@ -469,7 +484,12 @@ def link_sig(media_obj: str, exp: int) -> str:
     import hmac
 
     secret = (cfg().get("link_secret") or "").encode()
+    if len(secret) < 32:
+        return ""   # секрета нет (настройки не прочитаны) — ссылок не выдаём и не принимаем
     return hmac.new(secret, f"{media_obj}|{exp}".encode(), hashlib.sha256).hexdigest()[:40]
+
+
+PUB_OBJ_RE = re.compile(r"^te-vault/(?:seg/)?[A-Za-z0-9._-]{1,120}$")
 
 
 def https_for(uri: str) -> str:
@@ -488,10 +508,12 @@ def https_for(uri: str) -> str:
         except Exception as exc:  # noqa: BLE001 — битый ключ: пробуем ссылку TaleEngine
             log.info("Vault: подписать ссылку GCS не вышло: %s", exc)
     base = (c.get("public_url") or "").rstrip("/")
-    if base and c.get("link_secret") and m.group(1) == primary_bucket():
+    obj = m.group(2)
+    if base and m.group(1) == primary_bucket() and PUB_OBJ_RE.match(obj) and ".." not in obj:
         exp = int(time.time()) + ttl
-        obj = m.group(2)
-        return f"{base}/api/media/pub/{quote(obj, safe='/')}?e={exp}&s={link_sig(obj, exp)}"
+        sig = link_sig(obj, exp)
+        if sig:
+            return f"{base}/api/media/pub/{quote(obj, safe='/')}?e={exp}&s={sig}"
     return ""
 
 
@@ -517,7 +539,7 @@ def deliver_refs(messages, model: str, connection: dict | None, force: bool = Fa
     """
     if not (force or wants_https(model, connection)) or not has_vault_refs(messages):
         return messages
-    out = []
+    out, changed = [], False
     for m in messages:
         c = m.get("content") if isinstance(m, dict) else None
         if isinstance(c, list) and any(_is_vault_ref(b) for b in c):
@@ -527,10 +549,11 @@ def deliver_refs(messages, model: str, connection: dict | None, force: bool = Fa
                     url = https_for(b["image_url"]["url"])
                     if url:
                         b = {**b, "image_url": {**b["image_url"], "url": url}}
+                        changed = True
                 blocks.append(b)
             m = {**m, "content": blocks}
         out.append(m)
-    return out
+    return out if changed else messages   # подписать нечем — тот же список (и без пустого повтора после 403)
 
 
 # ================================ после перезапуска и уборка ================================

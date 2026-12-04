@@ -16,9 +16,12 @@ CONN = {"use_proxy": True, "base_url": "http://p:4000", "default_model": "gemini
 # ================================ маршрутизация ================================
 
 def test_route_role_semantics():
-    # пусто у «быстрой» роли — summary_model, ровно как задана (основной аккаунт, без префикса)
+    # пусто у «быстрой» роли — summary_model на активном аккаунте (как у памяти)
     conn, model = llm_gateway.route_role(CONN, "voice_director_model", fast_default=True)
-    assert model == "gemini-flash" and llm_gateway._route_kwargs(conn, model)["model"] == "litellm_proxy/gemini-flash"
+    assert model == "gemini-flash" and llm_gateway._route_kwargs(conn, model)["model"] == "litellm_proxy/sis/gemini-flash"
+    # явная модель без префикса — основной аккаунт
+    conn, model = llm_gateway.route_role({**CONN, "routing": {"draft_model": "gemini-z"}}, "draft_model")
+    assert llm_gateway._route_kwargs(conn, model)["model"] == "litellm_proxy/gemini-z"
     # @chat — модель чата на АКТИВНОМ аккаунте
     conn, model = llm_gateway.route_role({**CONN, "routing": {"draft_model": "@chat"}}, "draft_model", "gemini-x",
                                          fast_default=True)
@@ -37,6 +40,11 @@ def test_routing_saved_hot_and_cleaned(client):
             "pdf_chrome": "/opt/chrome"}).json()
         assert r["routing"] == {"veo_model": "sis/veo-3.1-generate-001", "image_model": "sis/gemini-3-pro-image"}
         assert r["pdf_chrome"] == "/opt/chrome"
+        r2 = client.put("/api/settings/connection", json={**saved, "routing": {"veo_model": "@chat",
+                                                                               "draft_model": "@chat"}}).json()
+        assert r2["routing"] == {"draft_model": "@chat"}   # «модель чата» для Veo не бывает
+        client.put("/api/settings/connection", json={**saved, "routing": {
+            "veo_model": "sis/veo-3.1-generate-001", "image_model": "sis/gemini-3-pro-image"}})
         # поле не прислали — маршрутизация не стирается
         again = client.put("/api/settings/connection", json={**{k: v for k, v in saved.items() if k != "routing"}}).json()
         assert again["routing"]["veo_model"] == "sis/veo-3.1-generate-001"
@@ -239,3 +247,97 @@ def test_library_labels_do_not_overwrite_acting_prompt():
     cv = speech.char_voice({"voice_description": "хрипловатый, ленивая усмешка",
                             "library_labels": "gender: female, descriptive: pleasant"})
     assert cv["voice_description"] == "хрипловатый, ленивая усмешка" and cv["library_labels"].startswith("gender")
+
+
+# ================================ исправления по ревью ================================
+
+def test_public_link_needs_secret_and_vault_prefix(client, monkeypatch):
+    import hashlib
+    import hmac
+    import time
+
+    from backend import media_vault
+
+    e = int(time.time()) + 600
+    forged = hmac.new(b"", f"te-vault/x.mp4|{e}".encode(), hashlib.sha256).hexdigest()[:40]
+    monkeypatch.setattr(media_vault, "_cfg", {"_saved": True, "bucket": "b", "link_secret": ""})
+    assert media_vault.link_sig("te-vault/x.mp4", e) == ""
+    assert client.get(f"/api/media/pub/te-vault/x.mp4?e={e}&s={forged}").status_code == 403
+    monkeypatch.setattr(media_vault, "_cfg", {"_saved": True, "bucket": "b", "link_secret": "k" * 64})
+    good = media_vault.link_sig("other/secret.txt", e)
+    assert client.get(f"/api/media/pub/other/secret.txt?e={e}&s={good}").status_code == 403   # только te-vault/
+    assert client.get(f"/api/media/pub/te-vault/x.mp4?e={e}&s=%D0%B6").status_code == 403    # не hex — 403, не 500
+    assert media_vault.https_for("gs://b/other/secret.txt") == ""
+
+
+@pytest.mark.asyncio
+async def test_link_secret_created_on_first_load():
+    from backend import media_vault
+    from backend.database import init_db
+
+    await init_db()
+    c = await media_vault.load_settings()
+    assert len(c["link_secret"]) >= 32
+    again = await media_vault.load_settings()
+    assert again["link_secret"] == c["link_secret"]   # хранится, а не новый при каждом старте
+
+
+def test_image_model_keeps_routing_account():
+    from backend import chat_tools
+
+    conn = {**CONN, "routing": {"image_model": "sis/gemini-3-pro-image"}}
+    assert chat_tools.pick_model("gemini-2.5-flash-image", conn) == "sis/gemini-2.5-flash-image"
+    assert chat_tools.pick_model("other/x-image", conn) == "other/x-image"
+    assert chat_tools.pick_model("", conn) == "sis/gemini-3-pro-image"
+
+
+def test_review_fixes_voice_text():
+    n = speech.normalize_for_tts
+    assert n("Стоит $1,5 млн.") == "Стоит 1,5 миллиона долларов."
+    assert n("Получил 1,5$ сдачи") == "Получил 1,5 доллара сдачи"
+    assert n("Отдал $1,500 и $2 500 000") == "Отдал 1500 долларов и 2500000 долларов"
+    assert n("Встреча 12/05/2024 в 3/5 зала") == "Встреча 12/05/2024 в 3 из 5 зала"
+    assert speech.apply_actions("Я *правда* не знаю. *пожимает плечами*", False) == "Я *правда* не знаю."
+    assert speech.apply_actions("*смотрит* Ну да.", False) == "Ну да."
+    cv = speech.char_voice({})
+    assert "language_code" not in speech.request_body("eleven_turbo_v2", cv, "т")
+    assert "language_code" not in speech.request_body("eleven_monolingual_v1", cv, "т")
+    assert speech.request_body("eleven_flash_v2_5", cv, "т")["language_code"] == "ru"
+    on = speech.char_voice({"apply_text_normalization": "on"})
+    assert "apply_text_normalization" not in speech.request_body("eleven_flash_v2_5", on, "т")
+    assert speech.request_body("eleven_v4", on, "т")["apply_text_normalization"] == "on"
+
+
+@pytest.mark.asyncio
+async def test_v3_long_text_without_stitching_and_retry_on_400(monkeypatch):
+    bodies = []
+    reject = {"on": False}
+
+    class Client:
+        def __init__(self, *a, **k):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        async def post(self, url, json=None, headers=None):
+            bodies.append(dict(json))
+            if reject["on"] and ("previous_text" in json or "next_text" in json):
+                return type("R", (), {"status_code": 400, "content": b"", "text": "next_text is not supported"})()
+            return type("R", (), {"status_code": 200, "content": b"ID3", "text": ""})()
+
+    async def no_master(b):
+        return b
+    monkeypatch.setattr(httpx, "AsyncClient", Client)
+    monkeypatch.setattr(voice, "master", no_master)
+    long = ("Абзац о драконах. " * 50 + "\n\n") * 8
+    await speech.synth("k", "VoiceAAA1111", long.strip(), "eleven_v3", speech.char_voice({}))
+    assert len(bodies) >= 2 and not any("previous_text" in b or "next_text" in b for b in bodies)
+    bodies.clear()
+    reject["on"] = True
+    await speech.synth("k", "VoiceAAA1111", (("Абзац. " * 300 + "\n\n") * 6).strip(), "eleven_custom_x",
+                       speech.char_voice({}))
+    assert any("next_text" in b for b in bodies) and "next_text" not in bodies[1]   # повтор без склейки

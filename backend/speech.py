@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import logging
 import os
 import re
@@ -110,12 +111,22 @@ def request_body(model: str, cv: dict, text: str) -> dict:
     """Тело запроса TTS под модель: language_code (не у multilingual_v2) и нормализация текста."""
     body = {"text": text, "model_id": model, "voice_settings": api_settings(model, cv.get("voice_settings") or {})}
     lang = cv.get("language_code") or "auto"
-    if lang != "auto" and not model.startswith("eleven_multilingual_v2"):
+    if lang != "auto" and _LANG_MODELS.match(model or ""):
         body["language_code"] = lang
     norm = cv.get("apply_text_normalization") or "auto"
-    if norm in NORMALIZATION and norm != "auto":
-        body["apply_text_normalization"] = norm
+    if norm == "off" or (norm == "on" and not _FAST_V25.match(model or "")):
+        body["apply_text_normalization"] = norm   # «on» у Flash/Turbo v2.5 — только по Enterprise
     return body
+
+
+# language_code принимают v4, v3 и Flash/Turbo v2.5 (multilingual_v2 и старые — нет).
+_LANG_MODELS = re.compile(r"^eleven_(v4|v3|flash_v2_5|turbo_v2_5)")
+_FAST_V25 = re.compile(r"^eleven_(flash|turbo)_v2_5")
+# Склейка соседним текстом (previous_text/next_text): v3 её не поддерживает.
+def _stitching(model: str) -> bool:
+    from backend.voice import family
+
+    return family(model) != "v3"
 
 
 # ================================ текст ================================
@@ -148,6 +159,18 @@ def clean_text(text: str, keep_marks: bool = False) -> str:
 _ACTION_RE = re.compile(r"(?<![*\w])\*(?!\s)([^*\n]{1,600}?)(?<!\s)\*(?![*\w])")
 
 
+def _is_action(m, text: str) -> bool:
+    """
+    Действие — фраза в *звёздочках* (2+ слова) или отдельный кусок в начале
+    строки / после конца предложения. Одно *выделенное* слово внутри речи
+    («Я *правда* не знаю») — ударение, а не действие.
+    """
+    if " " in m.group(1).strip():
+        return True
+    before = text[:m.start()].rstrip(" \t")
+    return not before or before[-1] in "\n.!?…»\"-—:"
+
+
 def apply_actions(raw: str, voice_actions: bool) -> str:
     """
     Описания действий в *звёздочках*: озвучивать — оставить текст целиком (снять
@@ -155,7 +178,8 @@ def apply_actions(raw: str, voice_actions: bool) -> str:
     """
     if voice_actions:
         return raw
-    out = _ACTION_RE.sub("", raw or "")
+    text = raw or ""
+    out = _ACTION_RE.sub(lambda m: "" if _is_action(m, text) else m.group(0), text)
     return re.sub(r"[ \t]{2,}", " ", out).strip() or raw
 
 
@@ -172,14 +196,18 @@ def _plural(n: int, one: str, few: str, many: str) -> str:
 
 
 def _dollars(m) -> str:
-    raw = re.sub(r"[\s,]", "", m.group("n") or "")
+    n = m.group("n") or ""
+    dec = re.search(r"[.,](\d{1,2})$", n)
+    intpart = n[:dec.start()] if dec else n
+    intpart = re.sub(r"[\s,\u00a0]", "", intpart)              # тысячи: «1,500», «1 500»
+    raw = intpart + ("." + dec.group(1) if dec else "")
     mult = (m.group("mult") or "").lower().rstrip(".")
     try:
-        val = float(raw.replace(",", "."))
+        val = float(raw)
     except ValueError:
         return m.group(0)
     whole = int(val)
-    num = raw if "." in raw else str(whole)
+    num = (intpart + "," + dec.group(1)) if dec else str(whole)   # по-русски — десятичная запятая
     if mult:
         forms = {"тыс": ("тысяча", "тысячи", "тысяч"), "k": ("тысяча", "тысячи", "тысяч"),
                  "млн": ("миллион", "миллиона", "миллионов"), "m": ("миллион", "миллиона", "миллионов"),
@@ -202,11 +230,14 @@ def normalize_for_tts(text: str, lang: str = "ru") -> str:
     russian = lang in ("ru", "auto") and bool(re.search(r"[а-яё]", t, re.I))
     if not russian:
         return t
-    num = r"(?P<n>\d(?:[\d,]|\s(?=\d{3}\b))*(?:\.\d+)?)"
+    # Число: группы тысяч по три цифры («1,500», «1 500 000»), десятичная часть —
+    # запятая или точка и 1–2 цифры («1,5»), иначе просто цифры.
+    num = r"(?P<n>\d{1,3}(?:[,\u00a0 ]\d{3})+(?:[.,]\d{1,2})?(?!\d)|\d+(?:[.,]\d{1,2})?(?!\d))"
     t = re.sub(r"\$\s?" + num + r"(?:\s?(?P<mult>тыс\.?|млн|млрд|[kKmM]\b))?", _dollars, t)
     t = re.sub(num + r"(?:\s?(?P<mult>тыс\.?|млн|млрд))?\s?\$", _dollars, t)
-    t = re.sub(r"\b(\d{4})\s*/\s*(\d{4})\b", r"\1–\2", t)                              # 2024/2025 → годы
-    t = re.sub(r"\b(\d+)\s*/\s*(\d+)\b", r"\1 из \2", t)                              # 3/5 → 3 из 5
+    t = re.sub(r"(?<![\d/])(\d{4})\s*/\s*(\d{4})(?![\d/])", r"\1–\2", t)               # 2024/2025 → годы
+    # 3/5 → 3 из 5; даты и цепочки (12/05/2024) не трогаем — их прочтёт нормализация ElevenLabs.
+    t = re.sub(r"(?<![\d/])(\d{1,3})\s*/\s*(\d{1,3})(?![\d/])", r"\1 из \2", t)
     t = re.sub(r"\b([а-яё]{1,4})/([а-яё]{1,4})\b",
                lambda m: f"{m.group(1)} в {_UNITS[m.group(2).lower()]}" if m.group(2).lower() in _UNITS
                else f"{m.group(1)} или {m.group(2)}", t, flags=re.I)                   # км/ч, он/она
@@ -314,7 +345,7 @@ async def _direct_one(text: str, character, cv: dict, conn: dict, model: str, mo
     # Защита от «пересказа» и выброшенных действий: без подсказок текст должен
     # остаться почти тем же (±10 %) — иначе берём исходник целиком.
     plain = re.sub(r"\s+", " ", re.sub(r"\[[^\]]{1,60}\]", "", out)).strip()
-    src = re.sub(r"\s+", " ", plain_src).strip()
+    src = re.sub(r"\s+", " ", re.sub(r"\[[^\]]{1,60}\]", "", plain_src)).strip()
     if not out or len(plain) < len(src) * 0.9 or len(plain) > len(src) * 1.15 + 40:
         return plain_src
     return out
@@ -360,13 +391,20 @@ async def synth(key: str, voice_id: str, text: str, model: str, cv: dict) -> byt
     async with httpx.AsyncClient(timeout=300) as client:
         for i, part in enumerate(parts):
             body = request_body(model, cv, part)
-            if len(parts) > 1:
+            if len(parts) > 1 and _stitching(model):
                 if i > 0:
                     body["previous_text"] = parts[i - 1][-1000:]
                 if i + 1 < len(parts):
                     body["next_text"] = parts[i + 1][:1000]
-            r = await client.post(f"{voice.API}/text-to-speech/{voice_id}?output_format=mp3_44100_128",
-                                  json=body, headers={"xi-api-key": key, "accept": "audio/mpeg"})
+            url = f"{voice.API}/text-to-speech/{voice_id}?output_format=mp3_44100_128"
+            hdrs = {"xi-api-key": key, "accept": "audio/mpeg"}
+            r = await client.post(url, json=body, headers=hdrs)
+            if r.status_code == 400 and ("previous_text" in body or "next_text" in body) \
+                    and re.search(r"previous_text|next_text|stitch", r.text or "", re.I):
+                # Модель не умеет склейку — тот же кусок без соседнего текста.
+                body.pop("previous_text", None)
+                body.pop("next_text", None)
+                r = await client.post(url, json=body, headers=hdrs)
             if r.status_code >= 300:
                 detail = r.text[:300].replace(key, "…")
                 raise SpeechError(f"ElevenLabs ({r.status_code}): {detail}")
@@ -441,9 +479,14 @@ async def _speak_locked(db, msg, sess, user, connection, custom_text, force) -> 
         raise SpeechError(f"Слишком длинное сообщение для озвучки (больше {MAX_TEXT_CHARS} символов).")
     h = text_hash(source)
     old = msg.tts if isinstance(msg.tts, dict) else {}
+    cfg_now = await voice.load(db)
+    # Отпечаток настроек: сменили модель, ползунки, язык, «действия» — озвучка новая.
+    sig = text_hash(json.dumps({"m": cfg_now.get("model"), "s": cv["voice_settings"], "a": cv["voice_actions"],
+                                "l": cv["language_code"], "n": cv["apply_text_normalization"],
+                                "d": cv["directing_enabled"]}, sort_keys=True))
     if (not force and old.get("media_id") and old.get("text_hash") == h
             and (old.get("base_hash") or old.get("text_hash")) == base_hash
-            and old.get("voice_id") == cv["voice_id"]):
+            and old.get("voice_id") == cv["voice_id"] and old.get("sig", sig) == sig):
         item = await db.get(models.MediaItem, old["media_id"])
         if item is not None and item.path and os.path.exists(item.path):
             return {**brief_from(old), "cached": True}
@@ -476,7 +519,7 @@ async def _speak_locked(db, msg, sess, user, connection, custom_text, force) -> 
                                 mime="audio/mpeg", name=name, size=len(audio), received=len(audio), path=path,
                                 status="stored", duration_ms=dur, gcs_status="local"))
         old_mid = old.get("media_id")
-        msg.tts = {"media_id": mid, "voice_id": cv["voice_id"], "voice_name": cv["voice_name"],
+        msg.tts = {"media_id": mid, "voice_id": cv["voice_id"], "voice_name": cv["voice_name"], "sig": sig,
                    "text_hash": h, "base_hash": base_hash, "custom": custom_text is not None, "script": script,
                    "model": model, "duration_sec": round((dur or 0) / 1000, 2) or None}
         await db.commit()

@@ -96,9 +96,9 @@ def test_voice_message_end_to_end_and_cache(client, eleven):
         assert tts["key"] == "sk_test_key" and tts["body"]["model_id"] == "eleven_v4"
         # Eleven v4: только стабильность и сходство.
         assert tts["body"]["voice_settings"] == {"stability": 0.4, "similarity_boost": 0.9}
-        # Режиссёр — строго основной аккаунт: без acc2/, активный — основной.
+        # Режиссёр по умолчанию — быстрая модель на активном аккаунте (как память).
         llm = eleven["llm"][0]
-        assert llm["model"] == "gemini-flash" and llm_gateway.account_prefix(llm["conn"]) == ""
+        assert llm["model"] == "gemini-flash" and llm_gateway.account_prefix(llm["conn"]) == "acc2/"   # 2.41.0: как у памяти — активный аккаунт
         assert "хрипловатая" in llm["messages"][0]["content"]
         # Файл — в media/speech и отдаётся по ссылке.
         audio = client.get(out["audio_url"])

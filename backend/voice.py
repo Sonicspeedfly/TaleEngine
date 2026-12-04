@@ -236,7 +236,7 @@ async def speak(tc, args: dict, cfg: dict) -> dict:
     model = cfg.get("model") or DEFAULT_MODEL
     if not tags_ok(model):   # теги старые модели прочитали бы вслух
         text = re.sub(r"\[[a-zA-Z][^\]\n]{0,60}\]\s*", "", text).strip() or text
-    cv = speech.char_voice({"voice_id": voice_id})
+    cv = speech.char_voice({"voice_id": voice_id, "language_code": "auto"})   # язык реплики — любой
     if args.get("stability") is not None:
         cv["voice_settings"]["stability"] = speech._num(args["stability"], cv["voice_settings"]["stability"])
     try:   # тот же запрос, что у озвучки реплик: поля под модель, мастеринг ffmpeg
