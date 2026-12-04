@@ -171,7 +171,7 @@ async def test_tools_open_update_read(tc):
 
 
 @pytest.mark.asyncio
-async def test_insert_visual_primary_only_and_saved(tc, monkeypatch):
+async def test_insert_visual_task_account_and_saved(tc, monkeypatch):
     from backend import llm_gateway, models
     from backend.database import AsyncSessionLocal
 
@@ -185,7 +185,8 @@ async def test_insert_visual_primary_only_and_saved(tc, monkeypatch):
     r = await _call(tc, "canvas_insert_visual", document_id=doc, target_location="Мир и сюжет",
                     prompt="Volcanic island", aspect_ratio="4:3", caption="Остров", style_preset="dark_aesthetic")
     assert r["ok"] and r["inserted"] == "Мир и сюжет"
-    assert seen["model"] == "gemini-image" and "acc2" not in seen["model"] and "Cinematic dark" in seen["prompt"]
+    # 2.42.0: аккаунт картинок по умолчанию — активный аккаунт чата (здесь «Сестра»).
+    assert seen["model"] == "acc2/gemini-image" and "Cinematic dark" in seen["prompt"]
     async with AsyncSessionLocal() as db:
         c = await db.get(models.Canvas, doc)
         item = await db.get(models.MediaItem, r["media_id"])
@@ -196,6 +197,11 @@ async def test_insert_visual_primary_only_and_saved(tc, monkeypatch):
     await _call(tc, "canvas_insert_visual", document_id=doc, target_location="Мир и сюжет",
                 prompt="Volcanic island", aspect_ratio="4:3", caption="Остров", style_preset="dark_aesthetic")
     assert not seen
+    # «Генерация картинок» → «Основной» в «Распределении задач» — тот же базовый артовый, без префикса.
+    tc.connection["task_accounts"] = {"image": ""}
+    await _call(tc, "canvas_insert_visual", document_id=doc, target_location="Мир и сюжет",
+                prompt="Dark forest", aspect_ratio="16:9", caption="Лес")
+    assert seen["model"] == "gemini-image"
 
 
 @pytest.mark.asyncio
@@ -216,7 +222,8 @@ async def test_multi_section_draft_parallel_on_primary(tc, monkeypatch):
         {"heading": "Глава 2. Практика", "instructions": "эксперимент"}])
     assert r["ok"] and [s["heading"] for s in r["sections"]] == ["Введение", "Глава 1. Теория", "Глава 2. Практика"]
     # Быстрая модель из подключения — как у памяти (2.41.0): имя с префиксом уходит на свой аккаунт.
-    assert all(c["model"] == "acc2/gemini-flash" for c in calls) and len(calls) == 3
+    # быстрая модель — на аккаунте задачи «Чат» (по умолчанию — активный, здесь «Сестра»)
+    assert all(c["model"] == "gemini-flash" and c["prefix"] == "acc2/" for c in calls) and len(calls) == 3
     async with AsyncSessionLocal() as db:
         c = await db.get(models.Canvas, doc)
     assert c.content.count("## Введение") == 1 and "Текст раздела «Введение»" in c.content

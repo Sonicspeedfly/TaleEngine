@@ -45,10 +45,9 @@ def default_connection() -> dict:
         # Хроника, картинки, эмбеддинги, файлы. Первый — основной, без префикса.
         "accounts": [{"name": "Основной", "prefix": ""}],
         "active_account": 0,
-        # Маршрутизация задач (2.41.0): какая модель (и аккаунт — префиксом в
-        # имени) делает каждую работу. Пусто — по умолчанию роли, «@chat» —
-        # текущая модель чата. См. llm_gateway.ROLE_DEFAULTS.
-        "routing": {},
+        # Распределение задач по аккаунтам (2.42.0): задача → префикс аккаунта
+        # или «@active» (активный аккаунт чата). См. llm_gateway.TASKS.
+        "task_accounts": {},
         # Chrome/Chromium для печати PDF (пусто — найти самому).
         "pdf_chrome": "",
     }
@@ -76,17 +75,21 @@ def clean_accounts(raw) -> list[dict]:
     return out[:8]
 
 
-ROUTING_ROLES = ("studio_model", "veo_model", "image_model", "music_model", "voice_director_model", "draft_model")
+TASK_KEYS = ("chat", "veo", "image", "music", "voice")
 
 
-def clean_routing(raw) -> dict:
-    """Роли маршрутизации: имя модели без пробелов (до 120 знаков) или «@chat»; лишнее — прочь."""
+def clean_task_accounts(raw, accounts: list[dict]) -> dict:
+    """Задача → «@active» или префикс одного из аккаунтов; неизвестное — прочь (= активный)."""
+    prefixes = {str(a.get("prefix") or "") for a in accounts or [] if isinstance(a, dict)}
     out = {}
-    for k in ROUTING_ROLES:
-        v = "".join(str((raw or {}).get(k) or "").split())[:120] if isinstance(raw, dict) else ""
-        if v == "@chat" and k in ("veo_model", "image_model", "music_model"):
-            continue   # «модель чата» Veo, картинками и музыкой не бывает — значит, по умолчанию
-        if v:
+    for k in TASK_KEYS:
+        v = (raw or {}).get(k) if isinstance(raw, dict) else None
+        if not isinstance(v, str) or v == "@active":
+            continue
+        v = "".join(v.split())
+        if v and not v.endswith("/"):
+            v += "/"   # префикс вписан без «/» — как у активного аккаунта
+        if v in prefixes:
             out[k] = v
     return out
 
@@ -109,19 +112,17 @@ async def set_connection(db, data: dict) -> dict:
         "use_proxy", "base_url", "api_key", "default_model", "image_model",
         "image_via_chat", "fallback_model", "auto_fallback",
         "summary_model", "embedding_model", "model_wait", "accounts", "active_account",
-        "routing", "pdf_chrome",
+        "task_accounts", "pdf_chrome",
     }
     clean = {}
     for k, v in data.items():
         if k not in allowed:
             continue
-        if k in ("accounts", "active_account", "routing", "pdf_chrome") and v is None:
+        if k in ("accounts", "active_account", "task_accounts", "pdf_chrome") and v is None:
             continue    # не прислали — оставляем сохранённое
         clean[k] = v.strip() if isinstance(v, str) else v
     if "accounts" in clean:
         clean["accounts"] = clean_accounts(clean["accounts"])
-    if "routing" in clean:
-        clean["routing"] = clean_routing(clean["routing"])
     if "pdf_chrome" in clean and clean["pdf_chrome"] is None:
         clean.pop("pdf_chrome")
     if "accounts" in clean and "active_account" not in clean and "active_prefix" not in data:
@@ -157,6 +158,13 @@ async def set_connection(db, data: dict) -> dict:
         if want and not want.endswith("/"):
             want += "/"
         clean["active_account"] = next((i for i, a in enumerate(accounts) if a.get("prefix") == want), 0)
+    if "task_accounts" in clean or "accounts" in clean:
+        # Выбор аккаунтов задач — только среди существующих аккаунтов: удалили
+        # аккаунт — его задачи возвращаются на «активный аккаунт чата».
+        accounts = clean.get("accounts") or ((row.value or {}).get("accounts") if row else None) \
+            or default_connection()["accounts"]
+        raw = clean["task_accounts"] if "task_accounts" in clean else ((row.value or {}).get("task_accounts") if row else {})
+        clean["task_accounts"] = clean_task_accounts(raw, accounts)
     if row is None:
         row = AppSetting(key=CONNECTION_KEY, value=clean)
         db.add(row)

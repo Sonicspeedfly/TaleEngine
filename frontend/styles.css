@@ -2388,6 +2388,11 @@ input[type="range"] { width: 100%; margin: 2px 0; box-sizing: border-box; }
 .acc-row .acc-name { flex: 1 1 auto; min-width: 0; }
 .acc-row .acc-prefix { flex: 0 0 96px; min-width: 0; }
 .acc-row.is-active .acc-name { border-color: var(--accent); }
+/* Распределение задач по аккаунтам (2.42.0) */
+.task-accounts { margin-top: 10px; padding: 10px 12px; border: 1px solid var(--border-subtle); border-radius: 10px; }
+.task-accounts h4 { margin: 0 0 4px; }
+.task-accounts label { display: block; margin-top: 8px; }
+.task-accounts select { width: 100%; margin-top: 4px; }
 /* Аватар в редакторе персонажа (2.26.1): крупный, кнопки — одной полосой. */
 .avatar-edit { display: flex; align-items: center; gap: 12px; margin-bottom: 12px; }
 .avatar-edit-img { width: 72px; height: 72px; border-radius: 50%; object-fit: cover; flex: none;

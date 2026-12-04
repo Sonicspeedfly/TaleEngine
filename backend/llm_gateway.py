@@ -88,8 +88,8 @@ def _attachment_data_uri(att: AttachmentIn, default_mime: str) -> str:
 def _content_from_attachment(att: AttachmentIn) -> dict:
     """Превращает вложение в content-блок формата OpenAI/LiteLLM."""
     if getattr(att, "media_id", None):
-        # Media Vault (2.32.0): большое видео/аудио — только ссылкой gs://
-        # из хранилища Vault (gs:// или подписанная ссылка), никогда base64.
+        # Media Vault: большое видео/аудио — ссылкой vault://, которая при
+        # запросе станет gs:// копии в хранилище аккаунта модели (2.42.0).
         if att.ref_uri:
             from backend.media_refs import ref_block
 
@@ -525,32 +525,61 @@ def _route_kwargs(connection: Optional[dict], model_name: str) -> dict:
     return {"model": model_name}
 
 
-def _vault_denied(exc) -> bool:
-    """Ответ «нет доступа к файлу» (gs:// чужого проекта)."""
-    msg = str(exc or "").lower()
-    return ("403" in msg or "permission" in msg or "forbidden" in msg) and \
-        ("gs://" in msg or "storage" in msg or "permission" in msg)
+# Распределение задач по аккаунтам (2.42.0): «Подключение» → карточка
+# «Распределение задач по аккаунтам». Для каждой задачи — аккаунт Google
+# (префикс на прокси) или «@active» — активный аккаунт чата. Модель задачи —
+# её обычная модель (чат, Veo, картинки, Lyria, быстрая модель режиссёра) с
+# префиксом выбранного аккаунта: и запрос, и файлы идут в проект и хранилище
+# этого аккаунта, поэтому чужих gs:// (403) не бывает.
+TASKS = ("chat", "veo", "image", "music", "voice")
+ACTIVE = "@active"
 
 
-# Роли моделей (2.41.0): «Подключение» → «Маршрутизация задач». Значение — имя
-# модели на прокси как есть: с префиксом аккаунта — на тот аккаунт, без
-# префикса — на основной (первый) аккаунт; «@chat» — текущая модель чата
-# (на активном аккаунте). Пусто — значение по умолчанию роли.
-ROLE_DEFAULTS = {
-    "studio_model": "@chat",
-    "veo_model": "veo-3.1-fast-generate-001",
-    "image_model": "",            # пусто — connection.image_model (или модель картинок по умолчанию)
-    "music_model": "lyria-002",
-    "voice_director_model": "",   # пусто — быстрая модель (summary_model), иначе модель чата
-    "draft_model": "",            # пусто — быстрая модель (summary_model), иначе модель чата
-}
-CHAT = "@chat"
+def account_prefixes(connection: Optional[dict]) -> list[str]:
+    return ["".join(str(a.get("prefix") or "").split()) for a in (connection or {}).get("accounts") or []
+            if isinstance(a, dict)]
 
 
-def role_value(connection: Optional[dict], role: str) -> str:
-    r = (connection or {}).get("routing") or {}
-    v = str(r.get(role) or "").strip() if isinstance(r, dict) else ""
-    return v or ROLE_DEFAULTS.get(role, "")
+def task_prefix(connection: Optional[dict], task: str) -> str:
+    """Префикс аккаунта задачи: выбранный в карточке или активный аккаунт чата."""
+    v = ((connection or {}).get("task_accounts") or {})
+    v = v.get(task) if isinstance(v, dict) else None
+    if isinstance(v, str) and v != ACTIVE and v in account_prefixes(connection):
+        return v
+    return account_prefix(connection)
+
+
+def base_name(connection: Optional[dict], model: str) -> str:
+    """Имя модели без префикса аккаунта (и без «litellm_proxy/»)."""
+    name = (model or "").strip()
+    if name.startswith("litellm_proxy/"):
+        name = name[len("litellm_proxy/"):]
+    hit = next((p for p in sorted(account_prefixes(connection), key=len, reverse=True)
+                if p and name.startswith(p)), "")
+    return name[len(hit):]
+
+
+def task_model(connection: Optional[dict], task: str, model: str) -> str:
+    """Полное имя модели на прокси для задачи: префикс её аккаунта + базовое имя."""
+    base = base_name(connection, model)
+    return (task_prefix(connection, task) + base) if base else ""
+
+
+def for_task(connection: Optional[dict], task: str) -> dict:
+    """
+    Подключение задачи: активным становится аккаунт задачи (with_account
+    допишет его префикс к любой модели), а выбор остальных задач закрепляется
+    как был — «активный аккаунт чата» для них не съезжает вслед за этой задачей.
+    """
+    conn = dict(connection or {})
+    if not conn:
+        return conn
+    pinned = {t: task_prefix(conn, t) for t in TASKS}
+    prefixes = account_prefixes(conn)
+    if pinned[task] in prefixes:
+        conn["active_account"] = prefixes.index(pinned[task])
+    conn["task_accounts"] = pinned
+    return conn
 
 
 def explicit_route(connection: Optional[dict], model: str) -> dict:
@@ -569,21 +598,22 @@ def explicit_route(connection: Optional[dict], model: str) -> dict:
     return conn
 
 
+# Какой задаче принадлежит роль модели (быстрые роли — у своих задач).
+ROLE_TASK = {"voice_director_model": "voice", "draft_model": "chat"}
+
+
 def route_role(connection: Optional[dict], role: str, chat_model: str = "", fast_default: bool = False) -> tuple[dict, str]:
     """
-    (подключение, модель) для роли. «@chat» — модель чата на активном
-    аккаунте; пусто у «быстрых» ролей — summary_model (явный путь), иначе чат.
+    (подключение, модель) для служебной роли: аккаунт — из «Распределения
+    задач», модель — быстрая (summary_model) у быстрых ролей, иначе модель чата.
     """
     conn = connection or {}
-    v = role_value(conn, role)
-    chat = (chat_model or conn.get("default_model") or settings.DEFAULT_MODEL or "").strip()
-    if not v and fast_default:
-        # Быстрая модель по умолчанию — как у памяти: на активном аккаунте.
-        fast = (conn.get("summary_model") or "").strip()
-        return dict(conn), (fast or chat)
-    if not v or v == CHAT:
-        return dict(conn), chat
-    return explicit_route(conn, v), v
+    tconn = for_task(conn, ROLE_TASK.get(role, "chat"))
+    chat = base_name(conn, chat_model or conn.get("default_model") or settings.DEFAULT_MODEL or "")
+    if fast_default:
+        fast = base_name(conn, conn.get("summary_model") or "")
+        return tconn, (fast or chat)
+    return tconn, chat
 
 
 def effective_model(params: Optional[GenerationParams], connection: Optional[dict]) -> str:
@@ -1230,12 +1260,13 @@ async def _stream_attempt(
     # обычных дефолтов — см. sampling_overrides выше.
     call_kwargs.update(_SAMPLING_OVERRIDES.get() or {})
     _apply_connection(call_kwargs, params, connection)
-    # Media Vault (2.41.0): модели аккаунта-владельца бакета получают gs://,
-    # моделям других аккаунтов — подписанная https-ссылка (по настройке Vault).
+    # Media Vault (2.42.0): ссылки vault:// — в gs:// копии в хранилище
+    # аккаунта ЭТОЙ модели (догрузка через его прокси, иначе выжимка данными):
+    # модель не получает чужих gs://, а значит и 403 на файл.
     from backend import media_vault
 
-    _vault_raw = call_kwargs["messages"]
-    call_kwargs["messages"] = media_vault.deliver_refs(_vault_raw, call_kwargs.get("model", ""), connection)
+    call_kwargs["messages"] = await media_vault.resolve_refs(call_kwargs["messages"],
+                                                             call_kwargs.get("model", ""), connection)
 
     # Рассуждения (thinking): уровень пользователя или авто-включение при файлах.
     # LiteLLM транслирует reasoning_effort в thinkingBudget Gemini.
@@ -1318,30 +1349,17 @@ async def _stream_attempt(
         try:
             response = await litellm.acompletion(**call_kwargs)
         except Exception as first:  # noqa: BLE001
-            # Файлы Vault по gs:// модель этого аккаунта прочитать не может (403) —
-            # один повтор с подписанными https-ссылками (режим «auto»).
-            if _vault_denied(first) and media_vault.has_vault_refs(call_kwargs["messages"]) \
-                    and media_vault.cfg()["delivery"] == "auto":
-                fixed = media_vault.deliver_refs(_vault_raw, call_kwargs.get("model", ""), connection, force=True)
-                if fixed is not _vault_raw:
-                    logging.getLogger("aichat.vault").info("Vault: gs:// недоступен модели — повтор ссылками")
-                    call_kwargs["messages"] = fixed
-                    response = await litellm.acompletion(**call_kwargs)
-                    first = None
-            if first is None:
-                pass
             # Прокси не принял stream_options — гасим учёт токенов НАВСЕГДА (до
             # перезапуска) и повторяем запрос без него. Статистика — не повод
             # ронять генерацию; в 📊 просто не появятся цифры.
-            elif not (_ask_usage and _is_stream_options_rejection(str(first))):
+            if not (_ask_usage and _is_stream_options_rejection(str(first))):
                 raise
-            else:
-                logging.getLogger("aichat.usage").warning(
-                    "Прокси не принял stream_options — учёт токенов отключён: %s", first
-                )
-                _ask_usage = False
-                call_kwargs.pop("stream_options", None)
-                response = await litellm.acompletion(**call_kwargs)
+            logging.getLogger("aichat.usage").warning(
+                "Прокси не принял stream_options — учёт токенов отключён: %s", first
+            )
+            _ask_usage = False
+            call_kwargs.pop("stream_options", None)
+            response = await litellm.acompletion(**call_kwargs)
         try:
             usage_stats.live_headers(call_kwargs.get("model", ""),
                                      (getattr(response, "_hidden_params", None) or {}).get("additional_headers"))
@@ -1634,14 +1652,13 @@ def _collect_tool_call(acc: list, tcd) -> None:
 async def generate_image_tool(prompt: str, refs: list, aspect: str, size: str, model: str,
                               connection: Optional[dict] = None) -> str:
     """
-    Картинка для инструмента чата и Canvas — моделью из «Маршрутизации задач»
-    (2.41.0: любой аккаунт по префиксу в имени). Без референсов — /images/generations с aspect_ratio и image_size (LiteLLM
+    Картинка для инструмента чата и Canvas — моделью картинок с префиксом
+    аккаунта задачи «Генерация картинок» (chat_tools.pick_model). Без референсов — /images/generations с aspect_ratio и image_size (LiteLLM
     передаёт их Gemini как imageConfig); с референсами (правка, тот же
     персонаж) — через чат-модель картинок, соотношение — в тексте запроса.
     Возвращает data:URI (или URL).
     """
-    # Модель — как выбрана в «Маршрутизации задач»: с префиксом аккаунта — тот
-    # аккаунт, без префикса — основной (имя уходит в прокси как есть).
+    # Имя модели уже полное (с префиксом аккаунта задачи) — уходит в прокси как есть.
     conn = explicit_route(connection, model)
     if not refs:
         kwargs: dict = {"prompt": prompt, "n": 1, "timeout": max(120, first_timeout([], conn)),

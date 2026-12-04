@@ -1,4 +1,4 @@
-"""2.41.0: маршрутизация задач по моделям/аккаунтам без .env и ElevenLabs по модели + мастеринг."""
+"""2.41–2.42: распределение задач по аккаунтам без .env и ElevenLabs по модели + мастеринг."""
 import json
 import shutil
 import subprocess
@@ -15,53 +15,54 @@ CONN = {"use_proxy": True, "base_url": "http://p:4000", "default_model": "gemini
 
 # ================================ маршрутизация ================================
 
-def test_route_role_semantics():
-    # пусто у «быстрой» роли — summary_model на активном аккаунте (как у памяти)
-    conn, model = llm_gateway.route_role(CONN, "voice_director_model", fast_default=True)
-    assert model == "gemini-flash" and llm_gateway._route_kwargs(conn, model)["model"] == "litellm_proxy/sis/gemini-flash"
-    # явная модель без префикса — основной аккаунт
-    conn, model = llm_gateway.route_role({**CONN, "routing": {"draft_model": "gemini-z"}}, "draft_model")
-    assert llm_gateway._route_kwargs(conn, model)["model"] == "litellm_proxy/gemini-z"
-    # @chat — модель чата на АКТИВНОМ аккаунте
-    conn, model = llm_gateway.route_role({**CONN, "routing": {"draft_model": "@chat"}}, "draft_model", "gemini-x",
-                                         fast_default=True)
-    assert model == "gemini-x" and llm_gateway._route_kwargs(conn, model)["model"] == "litellm_proxy/sis/gemini-x"
-    # явная модель с префиксом — тот аккаунт
-    conn, model = llm_gateway.route_role({**CONN, "routing": {"draft_model": "sis/gemini-y"}}, "draft_model")
-    assert llm_gateway._route_kwargs(conn, model)["model"] == "litellm_proxy/sis/gemini-y"
-    assert llm_gateway.role_value({}, "veo_model") == "veo-3.1-fast-generate-001"
+def test_task_accounts_semantics():
+    # по умолчанию — активный аккаунт чата (здесь «Сестра»)
+    assert llm_gateway.task_prefix(CONN, "veo") == "sis/"
+    conn = {**CONN, "task_accounts": {"veo": "", "voice": "sis/", "image": "ghost/"}}
+    assert llm_gateway.task_prefix(conn, "veo") == ""            # выбран «Основной»
+    assert llm_gateway.task_prefix(conn, "image") == "sis/"      # неизвестный аккаунт — активный
+    assert llm_gateway.task_model(conn, "veo", "sis/veo-x") == "veo-x"
+    # подключение задачи: активным становится её аккаунт, выбор остальных закреплён
+    tconn = llm_gateway.for_task({**CONN, "task_accounts": {"chat": ""}}, "chat")
+    assert llm_gateway.account_prefix(tconn) == "" and llm_gateway.task_prefix(tconn, "music") == "sis/"
+    # быстрая роль: summary_model на аккаунте своей задачи
+    conn2, model = llm_gateway.route_role({**CONN, "task_accounts": {"voice": ""}}, "voice_director_model",
+                                          fast_default=True)
+    assert model == "gemini-flash" and llm_gateway._route_kwargs(conn2, model)["model"] == "litellm_proxy/gemini-flash"
+    conn3, model = llm_gateway.route_role(CONN, "draft_model", "sis/gemini-x")
+    assert llm_gateway._route_kwargs(conn3, model)["model"] == "litellm_proxy/sis/gemini-x"
 
 
-def test_routing_saved_hot_and_cleaned(client):
+def test_task_accounts_saved_hot_and_cleaned(client):
     saved = client.get("/api/settings/connection").json()
     try:
-        r = client.put("/api/settings/connection", json={**saved, "routing": {
-            "veo_model": " sis/veo-3.1-generate-001 ", "image_model": "sis/gemini-3-pro-image", "bogus": "x"},
+        base = {**saved, "accounts": CONN["accounts"]}
+        r = client.put("/api/settings/connection", json={**base, "task_accounts": {
+            "veo": " sis ", "image": "", "music": "@active", "bogus": "sis/", "voice": "ghost/"},
             "pdf_chrome": "/opt/chrome"}).json()
-        assert r["routing"] == {"veo_model": "sis/veo-3.1-generate-001", "image_model": "sis/gemini-3-pro-image"}
-        assert r["pdf_chrome"] == "/opt/chrome"
-        r2 = client.put("/api/settings/connection", json={**saved, "routing": {"veo_model": "@chat",
-                                                                               "draft_model": "@chat"}}).json()
-        assert r2["routing"] == {"draft_model": "@chat"}   # «модель чата» для Veo не бывает
-        client.put("/api/settings/connection", json={**saved, "routing": {
-            "veo_model": "sis/veo-3.1-generate-001", "image_model": "sis/gemini-3-pro-image"}})
-        # поле не прислали — маршрутизация не стирается
-        again = client.put("/api/settings/connection", json={**{k: v for k, v in saved.items() if k != "routing"}}).json()
-        assert again["routing"]["veo_model"] == "sis/veo-3.1-generate-001"
+        assert r["task_accounts"] == {"veo": "sis/", "image": ""} and r["pdf_chrome"] == "/opt/chrome"
+        # поле не прислали — выбор не стирается
+        again = client.put("/api/settings/connection", json={k: v for k, v in base.items() if k != "task_accounts"}).json()
+        assert again["task_accounts"] == {"veo": "sis/", "image": ""}
+        # аккаунт удалили — его задачи возвращаются на активный
+        gone = client.put("/api/settings/connection", json={
+            **{k: v for k, v in base.items() if k != "task_accounts"},
+            "accounts": [{"name": "Основной", "prefix": ""}], "active_account": 0}).json()
+        assert gone["task_accounts"] == {"image": ""}
     finally:
-        client.put("/api/settings/connection", json={**saved, "routing": {}, "pdf_chrome": ""})
+        client.put("/api/settings/connection", json={**saved, "task_accounts": {}, "pdf_chrome": ""})
 
 
-def test_veo_model_follows_routing_account():
+def test_veo_model_follows_task_account():
     from types import SimpleNamespace
 
     from backend import studio
 
-    tc = SimpleNamespace(connection={**CONN, "routing": {"veo_model": "sis/veo-3.1-fast-generate-001"}})
+    tc = SimpleNamespace(connection={**CONN, "task_accounts": {"veo": "sis/"}, "active_account": 0})
     assert studio._veo_model(tc, None) == "sis/veo-3.1-fast-generate-001"
     assert studio._veo_model(tc, "veo-3.1-generate-001") == "sis/veo-3.1-generate-001"   # вариант — на том же аккаунте
     assert studio._veo_model(tc, "other/veo-x") == "sis/veo-3.1-fast-generate-001"
-    assert studio._veo_model(SimpleNamespace(connection=CONN), None) == "veo-3.1-fast-generate-001"
+    assert studio._veo_model(SimpleNamespace(connection={**CONN, "active_account": 0}), None) == "veo-3.1-fast-generate-001"
 
 
 @pytest.mark.asyncio
@@ -94,20 +95,20 @@ async def test_lyria_uses_account_login(monkeypatch, tmp_path):
     monkeypatch.setattr(gcp_billing, "account_adc", lambda prefix: str(adc))
     monkeypatch.setattr(gcp_billing, "access_token", fake_token)
     monkeypatch.setattr(httpx, "AsyncClient", Client)
-    tc = SimpleNamespace(connection={**CONN, "routing": {"music_model": "sis/lyria-003"}}, music_count=0)
+    tc = SimpleNamespace(connection={**CONN, "task_accounts": {"music": "sis/"}, "active_account": 0}, music_count=0)
     res = await studio.run(tc, "studio_generate_music", {"prompt": "x"})
     assert res["result"]["ok"] is False and seen["path"] == str(adc)
-    assert "/projects/proj-sis/" in seen["url"] and seen["url"].endswith("/models/lyria-003:predict")
+    assert "/projects/proj-sis/" in seen["url"] and seen["url"].endswith("/models/lyria-002:predict")
 
 
-def test_studio_brain_overrides_turn_model(client, monkeypatch):
+def test_chat_task_account_applies_to_turn(client, monkeypatch):
     from backend import generation
 
     seen = {}
     real = generation.generation_manager.start
 
     async def spy(job_id, session_id, messages, params, on_complete=None, connection=None, kind=""):
-        seen.update(model=params.model, conn=connection)
+        seen.update(model=params.model if params else None, conn=connection)
         return await real(job_id, session_id, messages, params, on_complete=on_complete, connection=connection,
                           kind=kind)
     monkeypatch.setattr(generation.generation_manager, "start", spy)
@@ -115,16 +116,18 @@ def test_studio_brain_overrides_turn_model(client, monkeypatch):
     ch = client.post("/api/characters", json={"name": "Режиссёр"}).json()
     sid = client.post(f"/api/sessions?character_id={ch['id']}").json()["session_id"]
     try:
-        client.put("/api/settings/connection", json={**saved, "routing": {"studio_model": "sis/gemini-brain"},
+        client.put("/api/settings/connection", json={**saved, "task_accounts": {"chat": "sis/"},
                                                       "accounts": CONN["accounts"], "active_account": 0})
         r = client.post(f"/api/sessions/{sid}/send", json={"content": "снимем ролик", "params": {"studio": True}})
-        assert seen["model"] == "sis/gemini-brain"
-        assert llm_gateway._route_kwargs(seen["conn"], seen["model"])["model"].endswith("sis/gemini-brain")
+        # «Чат и анализ медиа» → «Сестра»: ход (и Студия) идёт её аккаунтом при активном «Основном»
+        assert llm_gateway._route_kwargs(seen["conn"], "gemini-pro")["model"] == "litellm_proxy/sis/gemini-pro"
         _wait_done(client, r.json()["job_id"])
+        client.put("/api/settings/connection", json={**saved, "task_accounts": {}, "accounts": CONN["accounts"],
+                                                      "active_account": 0})
         client.post(f"/api/sessions/{sid}/send", json={"content": "просто чат", "params": {"studio": False}})
-        assert seen["model"] in (None, "")   # без Студии — обычная модель чата
+        assert llm_gateway._route_kwargs(seen["conn"], "gemini-pro")["model"] == "litellm_proxy/gemini-pro"
     finally:
-        client.put("/api/settings/connection", json={**saved, "routing": {}})
+        client.put("/api/settings/connection", json={**saved, "task_accounts": {}})
 
 
 def test_pdf_chrome_from_settings(tmp_path):
@@ -251,44 +254,19 @@ def test_library_labels_do_not_overwrite_acting_prompt():
 
 # ================================ исправления по ревью ================================
 
-def test_public_link_needs_secret_and_vault_prefix(client, monkeypatch):
-    import hashlib
-    import hmac
-    import time
-
-    from backend import media_vault
-
-    e = int(time.time()) + 600
-    forged = hmac.new(b"", f"te-vault/x.mp4|{e}".encode(), hashlib.sha256).hexdigest()[:40]
-    monkeypatch.setattr(media_vault, "_cfg", {"_saved": True, "bucket": "b", "link_secret": ""})
-    assert media_vault.link_sig("te-vault/x.mp4", e) == ""
-    assert client.get(f"/api/media/pub/te-vault/x.mp4?e={e}&s={forged}").status_code == 403
-    monkeypatch.setattr(media_vault, "_cfg", {"_saved": True, "bucket": "b", "link_secret": "k" * 64})
-    good = media_vault.link_sig("other/secret.txt", e)
-    assert client.get(f"/api/media/pub/other/secret.txt?e={e}&s={good}").status_code == 403   # только te-vault/
-    assert client.get(f"/api/media/pub/te-vault/x.mp4?e={e}&s=%D0%B6").status_code == 403    # не hex — 403, не 500
-    assert media_vault.https_for("gs://b/other/secret.txt") == ""
+def test_old_vault_endpoints_are_gone(client):
+    assert client.get("/api/admin/vault").status_code in (404, 405)
+    assert client.get("/api/media/pub/te-vault/x.mp4?e=1&s=0").status_code in (404, 405)
 
 
-@pytest.mark.asyncio
-async def test_link_secret_created_on_first_load():
-    from backend import media_vault
-    from backend.database import init_db
-
-    await init_db()
-    c = await media_vault.load_settings()
-    assert len(c["link_secret"]) >= 32
-    again = await media_vault.load_settings()
-    assert again["link_secret"] == c["link_secret"]   # хранится, а не новый при каждом старте
-
-
-def test_image_model_keeps_routing_account():
+def test_image_model_follows_task_account():
     from backend import chat_tools
 
-    conn = {**CONN, "routing": {"image_model": "sis/gemini-3-pro-image"}}
+    conn = {**CONN, "active_account": 0, "image_model": "gemini-3-pro-image", "task_accounts": {"image": "sis/"}}
     assert chat_tools.pick_model("gemini-2.5-flash-image", conn) == "sis/gemini-2.5-flash-image"
     assert chat_tools.pick_model("other/x-image", conn) == "other/x-image"
     assert chat_tools.pick_model("", conn) == "sis/gemini-3-pro-image"
+    assert chat_tools.pick_model("", {**conn, "task_accounts": {}}) == "gemini-3-pro-image"
 
 
 def test_review_fixes_voice_text():

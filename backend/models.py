@@ -279,10 +279,15 @@ class MediaItem(Base):
     # receiving — идёт загрузка кусками; stored — файл собран на диске.
     status: Mapped[str] = mapped_column(String(20), default="receiving")
     duration_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    # "" — ещё не начинали; uploading / ready / failed — копия в GCS.
+    # "" — ещё не начинали; uploading / ready / failed — копия в хранилище
+    # аккаунта, на который файл грузили первым (аккаунт задачи «Чат»).
     gcs_status: Mapped[str] = mapped_column(String(20), default="")
     gcs_uri: Mapped[str] = mapped_column(Text, default="")
     gcs_error: Mapped[str] = mapped_column(Text, default="")
+    # Копии по аккаунтам (2.42.0): {префикс: {uri, file_id, alias, status, error}} —
+    # каждая загружена через хранилище LiteLLM-прокси своего аккаунта
+    # (бакет файлов аккаунта на прокси), поэтому модель любого аккаунта читает свою копию.
+    gcs_uris: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
 
 

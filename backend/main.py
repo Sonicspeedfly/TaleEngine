@@ -211,10 +211,6 @@ async def lifespan(app: FastAPI):
     media_refs.uploader.start()
     # Media Vault: копии в Google, прерванные перезапуском, — заново; брошенные
     # загрузки и файлы удалённых сообщений — с диска и из бакета (2.32.0).
-    try:
-        await media_vault.load_settings()   # настройки Vault из базы (2.41.0)
-    except Exception:  # noqa: BLE001 — без них Vault работает на начальных значениях
-        logging.getLogger("aichat").exception("Vault: настройки не прочитались")
     media_vault.start_background()
     # Сжатые копии аватарок и фонов, которых ещё нет (база из прошлых версий) —
     # фоном, по одной: до их готовности списки отдают исходники, как раньше.
@@ -311,9 +307,7 @@ class AccessMiddleware(BaseHTTPMiddleware):
 
     async def dispatch(self, request, call_next):
         path = request.url.path
-        # /api/media/pub/… — временные подписанные ссылки на файлы Vault для
-        # моделей (2.41.0): доступ проверяет подпись, а не вход.
-        if not (path.startswith("/api/") and path not in _OPEN_PATHS) or path.startswith("/api/media/pub/"):
+        if not (path.startswith("/api/") and path not in _OPEN_PATHS):
             return await call_next(request)
 
         sec = admin_service.security_cache()
@@ -1402,7 +1396,7 @@ async def inspect_context(
     )
     # Файлы хода: сколько пойдёт ссылкой, сколько целиком и сколько ждёт
     # загрузки в хранилище модели — по мете, данные файлов не читаются.
-    report["files"] = await media_refs.preview(built, params, await get_connection(db), db=db)
+    report["files"] = await media_refs.preview(built, params, llm_gateway.for_task(await get_connection(db), "chat"), db=db)
     report["character"] = character.name
     report["model"] = (params.model if params else "") or ""
     if sess.is_group:
@@ -2316,7 +2310,7 @@ async def edit_message_attachments(
         att_cache_clear()
         media_refs.uploader.sweep_soon()   # копии убранных файлов в хранилище модели — тоже
     if added:
-        media_refs.enqueue_message(added, None, await get_connection(db))
+        media_refs.enqueue_message(added, None, llm_gateway.for_task(await get_connection(db), "chat"))
     return {"attachments": [_att_meta(a) if isinstance(a, dict) else a for a in msg.attachments]}
 
 
@@ -2853,7 +2847,8 @@ async def vault_upload_complete(media_id: str, user=Depends(current_user), db: A
     item.path, item.status = final, "stored"
     item.duration_ms = await media_vault.probe_duration_ms(final)
     await db.commit()
-    media_vault.start_gcs_upload(item.id)
+    # Копия — в хранилище аккаунта задачи «Чат» через его LiteLLM-прокси (2.42.0).
+    media_vault.start_copy(item.id, media_vault.default_prefix(await get_connection(db)), first=True)
     return media_vault.serialize(item)
 
 
@@ -2862,78 +2857,6 @@ async def vault_info(media_id: str, token: str = "", x_user_token: str | None = 
                      db: AsyncSession = Depends(get_session)):
     item = await _vault_item(db, media_id, await _vault_user(db, token, x_user_token))
     return media_vault.serialize(item)
-
-
-# ---------- Media Vault: хранилище и доставка моделям (2.41.0) ----------
-
-def _vault_admin(user):
-    if user is not None and user.role != "admin":
-        raise HTTPException(403, "Только администратор")
-
-
-@app.get("/api/admin/vault")
-async def vault_settings_get(user=Depends(current_user)):
-    _vault_admin(user)
-    return media_vault.public_cfg()
-
-
-@app.put("/api/admin/vault")
-async def vault_settings_put(payload: dict = Body(...), user=Depends(current_user),
-                             db: AsyncSession = Depends(get_session)):
-    """Бакет, вход, чей бакет и доставка файлов — сохраняются и действуют сразу."""
-    _vault_admin(user)
-    try:
-        cfg = await media_vault.save_settings(db, payload if isinstance(payload, dict) else {})
-    except media_vault.VaultError as exc:
-        raise HTTPException(400, str(exc))
-    return media_vault.public_cfg(cfg)
-
-
-@app.get("/api/media/pub/{obj:path}")
-async def vault_public_link(obj: str, request: Request, e: int = 0, s: str = "",
-                            db: AsyncSession = Depends(get_session)):
-    """
-    Временная подписанная ссылка TaleEngine на файл Vault — для модели, которой
-    недоступен gs:// бакета (аккаунт другого проекта), когда нет ключа
-    сервисного аккаунта для подписи GCS. Проверяется подпись и срок.
-    """
-    import hmac
-    import time as _t
-
-    sig = media_vault.link_sig(obj, e)
-    if (e < int(_t.time()) or not sig or not re.fullmatch(r"[0-9a-f]{40}", s or "")
-            or not hmac.compare_digest(s, sig) or not media_vault.PUB_OBJ_RE.match(obj) or ".." in obj):
-        raise HTTPException(403, "Ссылка недействительна или истекла")
-    m = re.match(r"^te-vault/([a-f0-9]{16})\.[a-z0-9]{1,6}$", obj)
-    item = await db.get(models.MediaItem, m.group(1)) if m else None
-    if item is not None and item.status == "stored" and item.path and os.path.exists(item.path):
-        return await _serve_file(item.path, item.mime, request)
-    # Нет файла на диске (отрезок, копия для проверки) — отдаём из бакета.
-    import httpx
-
-    token, quota = await media_vault._gcs_token()
-    headers = {"Authorization": f"Bearer {token}"}
-    if quota:
-        headers["x-goog-user-project"] = quota
-    url = (f"https://storage.googleapis.com/storage/v1/b/{urllib.parse.quote(media_vault.primary_bucket())}/o/"
-           f"{urllib.parse.quote(obj, safe='')}?alt=media")
-    client = httpx.AsyncClient(timeout=httpx.Timeout(60, read=600))
-    resp = await client.send(client.build_request("GET", url, headers=headers), stream=True)
-    if resp.status_code >= 300:
-        await resp.aclose()
-        await client.aclose()
-        raise HTTPException(404, "Файла нет в хранилище")
-
-    async def body():
-        try:
-            async for chunk in resp.aiter_bytes(1024 * 1024):
-                yield chunk
-        finally:
-            await resp.aclose()
-            await client.aclose()
-    return StreamingResponse(body(), media_type=resp.headers.get("content-type") or "application/octet-stream",
-                             headers={k: v for k, v in (("Content-Length", resp.headers.get("content-length")),)
-                                      if v})
 
 
 async def _serve_file(path: str, mime: str, request: Request):
@@ -3636,7 +3559,7 @@ async def revise_canvas(
     instruction = (payload.get("instruction") or "").strip()
     if not instruction:
         raise HTTPException(400, "Пустая инструкция")
-    connection = await get_connection(db)
+    connection = llm_gateway.for_task(await get_connection(db), "chat")  # аккаунт задачи «Чат» (2.42.0)
     kind_word = "код" if canvas.kind == "code" else "документ"
     lang = f" (язык: {canvas.language})" if canvas.kind == "code" and canvas.language else ""
 
@@ -3853,7 +3776,7 @@ async def canvas_generate(
         raise HTTPException(400, "Пустой запрос")
 
     character = await db.get(models.Character, sess.character_id)
-    connection = await get_connection(db)
+    connection = llm_gateway.for_task(await get_connection(db), "chat")  # аккаунт задачи «Чат» (2.42.0)
     params = GenerationParams(**(payload.get("params") or {}))
 
     # 1. Сообщение пользователя — в чат как обычно (данные вложений — в blobs).
@@ -3941,7 +3864,7 @@ async def canvas_edit(
     prompt = (payload.get("prompt") or "").strip()
     if not prompt:
         raise HTTPException(400, "Пустой запрос")
-    connection = await get_connection(db)
+    connection = llm_gateway.for_task(await get_connection(db), "chat")  # аккаунт задачи «Чат» (2.42.0)
     params = GenerationParams(**(payload.get("params") or {}))
 
     db.add(models.Message(session_id=session_id, role="user", content=prompt,
@@ -4101,7 +4024,7 @@ async def make_image(
     картинки (аватары и фото из чата, с учётом последней внешности). Генерирует через
     chat-модель (если включено «через чат») или через image_generation.
     """
-    conn = await get_connection(db)
+    conn = llm_gateway.for_task(await get_connection(db), "image")  # аккаунт «Генерации картинок» (2.42.0)
     try:
         prompt, refs = await _build_art_context(db, session_id, payload, conn)
         if conn.get("image_via_chat"):
@@ -4138,7 +4061,7 @@ async def _start_group_turn(session_id, content, attachments, params, db, reply_
     sess = await db.get(models.ChatSession, session_id)
     reply_to_message_id = await _own_reply_id(db, session_id, reply_to_message_id)
     members = await group_chat.load_members(db, session_id)
-    connection = await get_connection(db)
+    connection = llm_gateway.for_task(await get_connection(db), "chat")  # аккаунт задачи «Чат» (2.42.0)
     director = sess.director
 
     original_content = content  # с командами — сохраним в чат, чтобы их было видно
@@ -4337,7 +4260,7 @@ async def _start_user_turn(session_id, content, attachments, params, db, reply_t
         return await _start_group_turn(session_id, content, attachments, params, db, reply_to_message_id,
                                        author_id=author_id)
     character = await db.get(models.Character, sess.character_id)
-    connection = await get_connection(db)
+    connection = llm_gateway.for_task(await get_connection(db), "chat")  # аккаунт задачи «Чат» (2.42.0)
 
     # Для модели добавляем ссылку на сообщение, на которое отвечает пользователь.
     # В общем чате реплика подписана автором — как и реплики людей в истории.
@@ -4375,7 +4298,8 @@ async def _start_user_turn(session_id, content, attachments, params, db, reply_t
     # Инструменты чата (2.34.0): картинка по ходу ответа. Контекст привязан к
     # задаче хода (она копирует его при создании) и снимается сразу после.
     vault_ids = set((await db.execute(select(models.MediaItem.id).where(
-        models.MediaItem.session_id == session_id, models.MediaItem.status == "stored"))).scalars().all())
+        models.MediaItem.session_id == session_id, models.MediaItem.status == "stored",
+        models.MediaItem.kind != "segment"))).scalars().all())   # временные фрагменты — не файлы чата
     voice_cfg = None
     if getattr(params, "studio", False):
         from backend import voice
@@ -4392,15 +4316,7 @@ async def _start_user_turn(session_id, content, attachments, params, db, reply_t
     tc_new.canvas_id = open_canvas.id if open_canvas is not None else None
     tc_new.owner_id = int(sess.owner_id or 0)
     tc_new.chat_model = _effective_model(params, connection)
-    # «Мозг» Veo Studio (2.41.0): в ходе со Студией отвечает модель из
-    # «Маршрутизации задач» (по умолчанию — модель чата). Как и модель чата, она
-    # идёт на активный аккаунт, а с префиксом в имени — на свой. Подключение
-    # хода не подменяется: запасная модель и повторы остаются на том же аккаунте.
     gen_params, gen_conn = params, connection
-    if getattr(params, "studio", False):
-        brain = llm_gateway.role_value(connection, "studio_model")
-        if brain and brain != llm_gateway.CHAT:
-            gen_params = params.model_copy(update={"model": brain})
     tool_tok = chat_tools.bind(tc_new)
     try:
         await generation_manager.start(
@@ -4426,7 +4342,7 @@ async def _start_regenerate(session_id, params, db, kind="regenerate") -> str:
     if not sess:
         raise HTTPException(404, "Сессия не найдена")
     character = await db.get(models.Character, sess.character_id)
-    connection = await get_connection(db)
+    connection = llm_gateway.for_task(await get_connection(db), "chat")  # аккаунт задачи «Чат» (2.42.0)
 
     msgs = (
         await db.execute(
@@ -4492,7 +4408,7 @@ async def _start_continue(session_id, params, db) -> str:
     if not sess:
         raise HTTPException(404, "Сессия не найдена")
     character = await db.get(models.Character, sess.character_id)
-    connection = await get_connection(db)
+    connection = llm_gateway.for_task(await get_connection(db), "chat")  # аккаунт задачи «Чат» (2.42.0)
 
     msgs = (
         await db.execute(
@@ -4591,7 +4507,7 @@ async def _start_answer(session_id, params, db, target, msgs=None, kind="send") 
                                        kind=kind if kind == "retry" else "group")
 
     character = await db.get(models.Character, sess.character_id)
-    connection = await get_connection(db)
+    connection = llm_gateway.for_task(await get_connection(db), "chat")  # аккаунт задачи «Чат» (2.42.0)
     labels = await messenger.author_labels(db, sess)
     text = (await _reply_prefix(db, target.reply_to_id, session_id)) \
         + messenger.label(target.content or "", labels.get(target.author_id))
@@ -4712,7 +4628,7 @@ async def _messenger_post(session_id: int, content: str, attachments, params, us
         await db.flush()
         msg.attachments = await store_attachments(db, msg.id, attachments)
         await db.commit()
-        connection = await get_connection(db)
+        connection = llm_gateway.for_task(await get_connection(db), "chat")  # аккаунт задачи «Чат» (2.42.0)
         media_refs.enqueue_message(msg.attachments, params, connection)
         message_id = msg.id
         turn_events.publish({"type": "message_new", "session_id": session_id,
@@ -5248,7 +5164,7 @@ class DraftFileMissing(HTTPException):
 async def _resolve_vault(session_id: int, user, atts) -> list:
     """
     Файлы Media Vault (media_id) — проверить, что файл из ЭТОГО чата и этого
-    пользователя, и подставить ссылку gs:// (2.32.0). ref_uri и vault_meta от
+    пользователя, и подставить ссылку vault:// (2.42.0). ref_uri и vault_meta от
     клиента не принимаются никогда: их ставит только сервер.
     """
     atts = list(atts or [])
@@ -5258,33 +5174,22 @@ async def _resolve_vault(session_id: int, user, atts) -> list:
     if not ids:
         return atts
 
-    async def _rows():
-        async with AsyncSessionLocal() as db:
-            rows = {i.id: i for i in (await db.execute(select(models.MediaItem).where(
-                models.MediaItem.id.in_(ids), models.MediaItem.session_id == session_id))).scalars().all()}
-            return rows, await get_connection(db)
-
-    rows, _conn = await _rows()
+    async with AsyncSessionLocal() as db:
+        rows = {i.id: i for i in (await db.execute(select(models.MediaItem).where(
+            models.MediaItem.id.in_(ids), models.MediaItem.session_id == session_id))).scalars().all()}
     for mid in ids:
         item = rows.get(mid)
         if item is None or item.status != "stored" or item.owner_id != drafts.owner_of(user):
             raise HTTPException(422, "Файл не найден в этом чате — загрузите его заново")
-    if any(rows[m].gcs_status == "uploading" for m in ids):
-        # Копия в Google почти готова (браузер ждёт её до отправки) — коротко ждём.
-        for mid in ids:
-            await media_vault.wait_ready(mid, 120)
-        rows, _conn = await _rows()
     for a in atts:
         if not a.media_id:
             continue
         item = rows[a.media_id]
         meta = media_vault.meta_of(item)
         a.type, a.mime, a.name, a.data, a.draft_fid = meta["type"], item.mime, item.name, "", None
-        # Модели любого аккаунта получают файл: gs:// или подписанной ссылкой —
-        # это решает media_vault.deliver_refs при самом запросе (2.41.0).
-        if not meta.get("uri"):
-            meta["why"] = "копия в хранилище Google не готова" + (f" ({item.gcs_error[:200]})" if item.gcs_error else "")
-        a.ref_uri = None if meta.get("why") else meta["uri"]
+        # Ссылка vault://: копией какого аккаунта она станет (и догрузка, если
+        # копии нет), решает media_vault.resolve_refs при самом запросе (2.42.0).
+        a.ref_uri = meta["uri"]
         a.vault_meta = meta
     return atts
 

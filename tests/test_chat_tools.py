@@ -72,7 +72,8 @@ def test_model_draws_image_sees_it_and_it_is_saved(client):
     finally:
         client.put("/api/settings/connection", json=saved)
     assert llm.calls[0]["tools"][0]["function"]["name"] == "chat_generate_or_edit_image"
-    assert seen["model"] == "litellm_proxy/gemini-3-pro-image"
+    # 2.42.0: «Генерация картинок» по умолчанию — активный аккаунт чата («Сестра»)
+    assert seen["model"] == "litellm_proxy/acc2/gemini-3-pro-image"
     assert seen["extra_body"] == {"aspect_ratio": "16:9", "image_size": "2K"}
     second = llm.calls[1]["messages"]
     tc = [m for m in second if m.get("tool_calls")][0]["tool_calls"][0]
@@ -109,13 +110,14 @@ async def test_refs_resolve_and_errors():
         await tc._refs(["g5"])
 
 
-def test_pick_model_any_account_by_routing():
-    """2.41.0: аккаунт выбирается в «Маршрутизации задач», запретов по именам нет."""
+def test_pick_model_any_account_by_task_accounts():
+    """2.42.0: аккаунт — из «Распределения задач по аккаунтам», запретов по именам нет."""
     assert chat_tools.pick_model("other/gemini-3-pro-image", {"image_model": "nano"}) == "other/gemini-3-pro-image"
     assert chat_tools.pick_model("gemini-2.5-flash-image", {}) == "gemini-2.5-flash-image"
     assert chat_tools.pick_model("", {}) == chat_tools.DEFAULT_IMAGE_MODEL
     assert chat_tools.pick_model("", {"image_model": "other/x-image"}) == "other/x-image"
-    routed = {"image_model": "nano", "routing": {"image_model": "work/gemini-3-pro-image"}}
+    routed = {"image_model": "gemini-3-pro-image", "task_accounts": {"image": "work/"},
+              "accounts": [{"name": "Основной", "prefix": ""}, {"name": "Работа", "prefix": "work/"}]}
     assert chat_tools.pick_model("", routed) == "work/gemini-3-pro-image"
 
 

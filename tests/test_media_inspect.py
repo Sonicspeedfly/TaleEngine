@@ -54,20 +54,15 @@ def test_model_inspects_segment_in_chat(client, tmp_path, monkeypatch):
     from tests.test_media_vault import _upload
 
     monkeypatch.setattr(settings, "MEDIA_DIR", str(tmp_path / "media"))
-    monkeypatch.setattr(media_vault, "start_gcs_upload", lambda mid: None)
     sid = _chat(client, "Видеоразбор")
     mid = _upload(client, sid, raw=_video(tmp_path))
     put = []
 
-    async def fake_put(path, obj, mime, name="", progress_key=""):
-        put.append((obj, mime, round(_dur(path), 1)))
-        return "gs://main/" + obj
-
-    async def no_delete(uri, delay=3600):
-        return None
+    async def fake_put(path, mime, name, prefix, connection=None, progress_key=""):
+        put.append((name, mime, round(_dur(path), 1)))
+        return {"uri": "gs://main/" + name, "file_id": "f", "alias": prefix + "gemini"}
 
     monkeypatch.setattr(media_vault, "put_file", fake_put)
-    monkeypatch.setattr(media_vault, "delete_later", no_delete)
     llm = FakeLLM({})
     llm.args = None
 
@@ -90,9 +85,12 @@ def test_model_inspects_segment_in_chat(client, tmp_path, monkeypatch):
         _wait_done(client, r.json()["job_id"])
     names = [t["function"]["name"] for t in llm.calls[0]["tools"]]
     assert "media_inspect_segment" in names
-    assert put and put[0][0].startswith(f"te-vault/seg/{mid}-3-7") and put[0][1] == "video/mp4" and 3.5 < put[0][2] < 4.6
+    # Фрагмент — копией через прокси (сначала — сам загруженный файл, затем фрагмент).
+    seg = [p for p in put if p[0].startswith(f"{mid}-3-7")]
+    assert seg and seg[0][1] == "video/mp4" and 3.5 < seg[0][2] < 4.6
     last = llm.calls[1]["messages"][-1]["content"]
-    assert any((b.get("image_url") or {}).get("url", "").startswith("gs://main/te-vault/seg/") for b in last)
+    assert any((b.get("image_url") or {}).get("url", "").startswith(f"gs://main/{mid}-3-7") for b in last)
+    assert "vault://" not in json.dumps(llm.calls[1]["messages"])
     bot = [m for m in client.get(f"/api/sessions/{sid}/messages").json() if m["role"] == "assistant"][-1]
     assert "0:03–0:07" in bot["content"]
 

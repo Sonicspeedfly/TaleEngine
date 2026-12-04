@@ -158,7 +158,8 @@ async def _items(tc) -> dict:
 
     async with AsyncSessionLocal() as db:
         rows = (await db.execute(select(models.MediaItem).where(
-            models.MediaItem.session_id == tc.session_id, models.MediaItem.status == "stored"))).scalars().all()
+            models.MediaItem.session_id == tc.session_id, models.MediaItem.status == "stored",
+            models.MediaItem.kind != "segment"))).scalars().all()   # временные фрагменты и копии проверки — не файлы чата
     return {r.id: r for r in rows}
 
 
@@ -171,42 +172,20 @@ async def _item(tc, media_id: str):
 
 async def save_output(tc, path: str, name: str, kind: str, mime: str, *, show: bool = True,
                       upload: bool = True) -> dict:
-    """Готовый файл студии → MediaItem этого чата (+ копия в Google), в ответ и модели."""
-    from backend import models
-    from backend.database import AsyncSessionLocal
-
-    mid = media_vault.new_id()
-    final = media_vault.final_path(mid, name)
-    await asyncio.to_thread(os.replace, path, final)
-    size = os.path.getsize(final)
-    dur = await media_vault.probe_duration_ms(final)
-    # Сначала строка в БД: файл уже оплачен (Veo, Lyria, ElevenLabs) — сбой
-    # выгрузки в Google не должен оставить его сиротой на диске.
-    async with AsyncSessionLocal() as db:
-        db.add(models.MediaItem(id=mid, session_id=tc.session_id, owner_id=0, kind=kind, mime=mime, name=name,
-                                size=size, received=size, path=final, status="stored", duration_ms=dur))
-        await db.commit()
+    """Готовый файл студии → MediaItem этого чата (+ копия в хранилище аккаунта), в ответ и модели."""
+    dur = await media_vault.probe_duration_ms(path)
+    # Файл уже оплачен (Veo, Lyria, ElevenLabs): сначала строка в БД, затем
+    # копия в хранилище аккаунта модели чата — через его LiteLLM-прокси (2.42.0).
+    prefix = media_vault.model_account(tc.chat_model, tc.connection)
+    staged = await media_vault.stage(path, kind, mime, name, tc.session_id, prefix, duration_ms=dur,
+                                     wait=media_vault.MIRROR_WAIT_S if upload else 0)
+    mid, size, uri, warn = staged["media_id"], staged["size"], staged["uri"], ""
     tc.vault_ids.add(mid)
     if show:
         tc.media.append(mid)
-    uri, warn = "", ""
-    if upload:
-        try:
-            uri = await media_vault.put_file(final, f"te-vault/{mid}{os.path.splitext(final)[1]}", mime, name)
-        except asyncio.CancelledError:
-            # Stop/потолок хода посреди выгрузки: докачаем фоном (переживает отмену хода).
-            media_vault.start_gcs_upload(mid)
-            raise
-        except Exception as exc:  # noqa: BLE001
-            log.info("Студия: выгрузка %s не удалась: %s", mid, exc)
-            warn = (f"Файл сохранён у пользователя, но в хранилище Google не выгрузился ({str(exc)[:200]}) — "
-                    "посмотреть его сама ты сейчас не можешь. Не создавай заново.")
-        async with AsyncSessionLocal() as db:
-            row = await db.get(models.MediaItem, mid)
-            if row is not None:
-                row.gcs_status, row.gcs_uri = ("ready", uri) if uri else ("failed", "")
-                row.gcs_error = "" if uri else warn[:500]
-                await db.commit()
+    if upload and staged["error"]:
+        warn = (f"Файл сохранён у пользователя, но копия в хранилище аккаунта не сделалась "
+                f"({staged['error'][:200]}) — посмотришь его сжатой выжимкой. Не создавай заново.")
     out = {"media_id": mid, "name": name, "duration": media_vault.fmt_duration(dur),
            "size_mb": round(size / 1048576, 1), "uri": uri, "mime": mime}
     if warn:
@@ -251,27 +230,17 @@ async def _list(tc) -> dict:
         for r in rows][:200]}}
 
 
-def split_prefix(model: str, connection: dict | None) -> tuple[str, str]:
-    """«префикс аккаунта» + «имя модели» по списку аккаунтов подключения."""
-    name = (model or "").strip()
-    prefixes = [str(a.get("prefix") or "").strip() for a in (connection or {}).get("accounts") or []
-                if isinstance(a, dict)]
-    hit = next((p for p in sorted(prefixes, key=len, reverse=True) if p and name.startswith(p)), "")
-    return hit, name[len(hit):]
-
-
 def _veo_model(tc, requested) -> str:
     """
-    Модель Veo (2.41.0): из «Маршрутизации задач» (аккаунт — префиксом). Модель
-    чата может попросить другой вариант Veo (fast/full/lite) — на том же аккаунте.
+    Модель Veo (2.42.0): аккаунт — задачи «Генерация видео (Veo)» из
+    «Распределения задач по аккаунтам». Модель чата может попросить другой
+    вариант Veo (fast/full/lite) — на том же аккаунте.
     """
     from backend import llm_gateway
 
-    prefix, base = split_prefix(llm_gateway.role_value(tc.connection, "veo_model") or DEFAULT_VEO, tc.connection)
     req = str(requested or "").strip()
-    if req.startswith("veo-") and "/" not in req:
-        base = req
-    return prefix + (base or DEFAULT_VEO)
+    base = req if req.startswith("veo-") and "/" not in req else DEFAULT_VEO
+    return llm_gateway.task_model(tc.connection, "veo", base)
 
 
 def _proxy(tc) -> tuple[str, dict]:
@@ -368,9 +337,9 @@ async def _music(tc, args: dict) -> dict:
         raise VaultError(f"Лимит: не больше {MAX_MUSIC_PER_TURN} треков Lyria за ответ.")
     from backend import llm_gateway
 
-    # Модель и аккаунт — из «Маршрутизации задач»: «префикс/lyria-002» → вход
-    # Google этого аккаунта (~/.gcloud-<имя>), без префикса — вход сервера.
-    prefix, lyria = split_prefix(llm_gateway.role_value(tc.connection, "music_model") or LYRIA_MODEL, tc.connection)
+    # Аккаунт — задачи «Генерация музыки (Lyria)»: с префиксом — вход Google
+    # этого аккаунта (~/.gcloud-<имя>), основной — вход сервера.
+    prefix, lyria = llm_gateway.task_prefix(tc.connection, "music"), LYRIA_MODEL
     adc = gcp_billing.account_adc(prefix) if prefix else ""
     if adc and not os.path.exists(adc):
         raise VaultError(f"Для аккаунта «{prefix}» нет входа Google ({adc}) — выполните на сервере "
@@ -543,14 +512,15 @@ async def _assemble(tc, args: dict) -> dict:
                     "-c:v", "libx264", "-preset", "veryfast", "-crf", "32", "-c:a", "aac", "-b:a", "64k", qc])
         # Мастер — в Vault и в Google сразу: в следующих ходах модель его видит, а не только тег.
         out = await save_output(tc, master, name, "video", "video/mp4")
+        # Копия для проверки (480p) — временный файл Vault в хранилище аккаунта модели.
         qc_uri = ""
         try:
-            qc_uri = await media_vault.put_file(qc, f"te-vault/seg/qc-{out['media_id']}.mp4", "video/mp4", name)
-            asyncio.get_running_loop().create_task(media_vault.delete_later(qc_uri))
+            qc_uri = (await media_vault.stage(qc, "segment", "video/mp4", f"qc-{out['media_id']}.mp4", tc.session_id,
+                                              media_vault.model_account(tc.chat_model, tc.connection)))["uri"]
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001 — монтаж у пользователя есть, проверить не выйдет
-            out["warning"] = f"Копия для проверки не выгрузилась ({str(exc)[:200]}) — монтаж сохранён у пользователя."
+            out["warning"] = f"Копия для проверки не сохранилась ({str(exc)[:200]}) — монтаж сохранён у пользователя."
     finally:
         for p in (master, qc):   # мастер к этому времени уже в Vault (или сборка упала) — хвостов в tmp нет
             try:

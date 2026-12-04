@@ -552,18 +552,14 @@ createApp({
       voiceSearch: "",
       voiceTest: { busy: false, audio: "", script: "" },         // 2.33.0: живые окна лимитов (60 с / 5 ч) по моделям
       voiceCfg: null,          // 2.37.0: озвучка ElevenLabs (ключи — только «…ab12»)
-      vaultCfg: null,          // 2.41.0: хранилище Media Vault (ключ сервисного аккаунта не приходит)
       voiceCustom: false,      // выбрана «Своя модель (ID)»: поле не исчезает, пока ID совпадает с готовым
-      vaultJson: "",
-      vaultClearJson: false,
-      modelsLoading: false,
-      routingRoles: [
-        { key: "studio_model", label: "🧠 Мозг и аналитика Studio (чтение медиа, таймкоды, планирование; без префикса — на активном аккаунте, как модель чата)", ph: "@chat — текущая модель чата" },
-        { key: "veo_model", label: "🎬 Генерация видео (Veo)", ph: "veo-3.1-fast-generate-001" },
-        { key: "image_model", label: "🎨 Картинки и правка (чат + Canvas)", ph: "модель артов из настроек выше" },
-        { key: "music_model", label: "🎵 Музыка (Lyria)", ph: "lyria-002" },
-        { key: "voice_director_model", label: "🎙 Режиссура озвучки (разметка перед ElevenLabs)", ph: "быстрая модель (или @chat)" },
-        { key: "draft_model", label: "📄 Черновики разделов документов", ph: "быстрая модель (или @chat)" },
+      // 2.42.0: «Распределение задач по аккаунтам» — аккаунт каждой работы.
+      taskRoles: [
+        { key: "chat", label: "💬 Чат и анализ медиа (видео, аудио, Студия, черновики документов)" },
+        { key: "veo", label: "🎬 Генерация видео (Veo)" },
+        { key: "image", label: "🎨 Генерация картинок (чат и документы)" },
+        { key: "music", label: "🎵 Генерация музыки (Lyria)" },
+        { key: "voice", label: "🎙 Режиссура озвучки (разметка перед ElevenLabs)" },
       ],
       remoteVoices: [],
       ctxBusy: false,
@@ -6324,14 +6320,16 @@ createApp({
         this.showToast("Не удалось загрузить «" + att.name + "»: " + (e.message || e));
       }
     },
-    // Копия в хранилище Google: «Отправить» ждёт её — модель получит файл ссылкой.
+    // Копия в хранилище аккаунта (через LiteLLM-прокси, 2.42.0): «Отправить» ждёт
+    // её — модель получит файл ссылкой. Не вышло — файл всё равно уходит: сервер
+    // догрузит копию при запросе или передаст сжатую выжимку.
     async _vaultWaitGcs(att) {
       const until = Date.now() + 60 * 60 * 1000;
       while (!att._gone) {
         if (Date.now() > until) {
           // Час без готовой копии — дальше не ждём: «Отправить» не должна висеть.
           att.vaultStage = "failed";
-          this.showToast("Копия «" + att.name + "» в хранилище Google так и не готова — модель файл не увидит.");
+          this.showToast("Копия «" + att.name + "» в хранилище аккаунта так и не готова — при отправке сервер попробует ещё раз или передаст сжатую выжимку.");
           return;
         }
         let st = null;
@@ -6341,8 +6339,8 @@ createApp({
           if (st.gcs_status === "ready") { att.vaultStage = "ready"; return; }
           if (st.gcs_status === "failed") {
             att.vaultStage = "failed";
-            this.showToast("Копия «" + att.name + "» в хранилище Google не удалась — модель файл не увидит. "
-              + (st.gcs_error || ""));
+            this.showToast("Копия «" + att.name + "» в хранилище аккаунта не удалась — при отправке сервер попробует ещё раз "
+              + "или передаст сжатую выжимку. " + (st.gcs_error || ""));
             return;
           }
         }
@@ -7341,43 +7339,27 @@ createApp({
       this.connStatus = "Сохранено";
       this.connOk = true;
     },
-    // ---------- Маршрутизация задач и Media Vault (2.41.0) ----------
-    secondPrefix() {
-      const a = (this.connection && this.connection.accounts || []).find((x) => x.prefix);
-      return a ? a.prefix : "";
+    // ---------- Распределение задач по аккаунтам (2.42.0) ----------
+    taskAccount(key) {
+      const t = (this.connection && this.connection.task_accounts) || {};
+      return Object.prototype.hasOwnProperty.call(t, key) ? t[key] : "@active";
     },
-    routingModels() {
-      const base = [...new Set([...(this.models || []), "veo-3.1-fast-generate-001", "veo-3.1-generate-001",
-        "veo-3.1-lite-generate-001", "lyria-002", "gemini-3-pro-image", "gemini-2.5-flash-image"])];
-      const out = ["@chat", ...base];
-      for (const a of (this.connection && this.connection.accounts) || []) {
-        if (a.prefix) base.forEach((m) => { if (!m.includes("/")) out.push(a.prefix + m); });
-      }
-      return out;
-    },
-    async refreshModels() {
-      this.modelsLoading = true;
+    async setTaskAccount(key, value) {
+      const t = { ...((this.connection && this.connection.task_accounts) || {}) };
+      if (value === "@active") delete t[key]; else t[key] = value;
+      this.connection.task_accounts = t;
       try {
-        const r = await this.api("/models");
-        if (r.ok) { this.models = r.models; this.showToast("Моделей в прокси: " + r.models.length); }
-        else this.showToast("Список моделей не загрузился: " + r.error);
-      } catch (e) { this.showToast("Список моделей не загрузился: " + e.message); }
-      finally { this.modelsLoading = false; }
-    },
-    async loadVaultCfg() {
-      try { this.vaultCfg = await this.api("/admin/vault"); } catch (e) { this.showToast("Vault: " + e.message); }
-    },
-    async saveVaultCfg() {
-      const c = this.vaultCfg;
-      if (!c) return;
-      try {
-        this.vaultCfg = await this.api("/admin/vault", { method: "PUT", body: JSON.stringify({
-          bucket: c.bucket, owner_prefix: c.owner_prefix, creds_path: c.creds_path, delivery: c.delivery,
-          public_url: c.public_url, link_ttl: c.link_ttl, creds_json: this.vaultJson || "",
-          clear_creds_json: !!this.vaultClearJson }) });
-        this.vaultJson = ""; this.vaultClearJson = false;
-        this.showToast("Vault сохранён — действует сразу");
-      } catch (e) { this.showToast("Vault не сохранён: " + e.message); }
+        await this.saveConnection();
+        const got = this.taskAccount(key);
+        if (value !== "@active" && got !== value.trim() && got !== value.trim() + "/") {
+          this.showToast("Аккаунт не сохранился: сначала сохраните список аккаунтов (префикс «" + value + "»)");
+          return;
+        }
+        const role = this.taskRoles.find((r) => r.key === key);
+        const acc = value === "@active" ? "активный аккаунт чата"
+          : ((this.connection.accounts || []).find((a) => a.prefix === value) || {}).name || value;
+        this.showToast((role ? role.label.replace(/ \(.*\)$/, "") : key) + " → " + acc);
+      } catch (e) { this.showToast("Не сохранилось: " + e.message); }
     },
     // ---------- Голос персонажа: озвучка реплик (2.39.0) ----------
     // Озвучка сообщения, если она про текущий текст (после свайпа/правки — нет).
@@ -9029,8 +9011,6 @@ createApp({
         return;
       }
       if (tab === "connection" && !this.voiceCfg) this.loadVoiceCfg(true);
-      if (tab === "connection" && !this.vaultCfg && this.isAdmin) this.loadVaultCfg();
-      if (tab === "connection" && this.connection && !this.connection.routing) this.connection.routing = {};
       if (tab === "character" && !this.elVoices) this.ensureVoices().catch(() => {});
       if (tab === "memory") {
         this.loadMemStatus();
@@ -9954,7 +9934,7 @@ createApp({
               </svg>
             </span>
             <span class="att-name" :title="a.name || ''">
-              {{ a.error ? 'ошибка' : (a.name || (a.type==='audio' ? 'аудио' : 'файл')) }}<i v-if="a.uploading"> · {{ upLabel(a) }}</i><i v-else-if="a.vaultStage==='gcs'"> · в хранилище Google {{ a.gcsPct || 0 }}%</i><i v-else-if="a.size"> · {{ fmtSize(a.size) }}<template v-if="a.duration_ms"> · {{ fmtDur(a.duration_ms) }}</template><template v-if="a.vaultTokens"> · ≈{{ fmtTokens(a.vaultTokens) }} ток.</template></i><i v-if="a.vaultStage==='ready'" title="Модель получит файл ссылкой из хранилища Google"> · ☁</i><i v-if="a.vaultStage==='failed'" title="Копия в хранилище Google не удалась"> · ⚠ без копии</i><i v-if="a.localOnly" title="Только на этом устройстве — в черновик чата не попал"> · 📱</i>
+              {{ a.error ? 'ошибка' : (a.name || (a.type==='audio' ? 'аудио' : 'файл')) }}<i v-if="a.uploading"> · {{ upLabel(a) }}</i><i v-else-if="a.vaultStage==='gcs'"> · в хранилище аккаунта {{ a.gcsPct || 0 }}%</i><i v-else-if="a.size"> · {{ fmtSize(a.size) }}<template v-if="a.duration_ms"> · {{ fmtDur(a.duration_ms) }}</template><template v-if="a.vaultTokens"> · ≈{{ fmtTokens(a.vaultTokens) }} ток.</template></i><i v-if="a.vaultStage==='ready'" title="Модель получит файл ссылкой из хранилища своего аккаунта"> · ☁</i><i v-if="a.vaultStage==='failed'" title="Копии пока нет: при отправке сервер попробует ещё раз или передаст сжатую выжимку"> · ⚠ без копии</i><i v-if="a.localOnly" title="Только на этом устройстве — в черновик чата не попал"> · 📱</i>
             </span>
             <a href="#" class="att-x" @click.prevent="removeAttachment(i)" title="Убрать" :aria-label="'Убрать вложение ' + (a.name || '')">✕</a>
           </span>
@@ -10557,7 +10537,7 @@ createApp({
           <label v-if="params.studio">Бюджет Veo на один ответ, секунд <span class="range-val">{{ params.studio_veo_seconds }}</span>
             <input type="number" min="0" max="600" step="4" v-model.number="params.studio_veo_seconds"
               @change="params.studio_veo_seconds = Math.min(600, Math.max(0, Math.round(+params.studio_veo_seconds || 0)))" /></label>
-          <p v-if="params.studio" class="muted" style="margin:2px 0 10px">В режиме студии модель видит все файлы Media Vault чата (записи OBS, диктофон, ролики), снимает планы Veo 3.1 (текст или картинка → видео), пишет музыку Lyria, размечает речь и паузы до миллисекунды и монтирует ffmpeg: точные отрезки, дорожки звука, приглушение музыки под голос, фильтр «CRT». Мастер 1080p — в ответе (скачать), копия 480p — модели на проверку. Всё — только основным аккаунтом. Veo дорогой: модель согласует план, а больше бюджета за ответ не снимет.</p>
+          <p v-if="params.studio" class="muted" style="margin:2px 0 10px">В режиме студии модель видит все файлы Media Vault чата (записи OBS, диктофон, ролики), снимает планы Veo 3.1 (текст или картинка → видео), пишет музыку Lyria, размечает речь и паузы до миллисекунды и монтирует ffmpeg: точные отрезки, дорожки звука, приглушение музыки под голос, фильтр «CRT». Мастер 1080p — в ответе (скачать), копия 480p — модели на проверку. Аккаунты Veo, Lyria и чата — в «Подключении» → «Распределение задач по аккаунтам». Veo дорогой: модель согласует план, а больше бюджета за ответ не снимет.</p>
           <p class="muted" style="margin:2px 0 10px">Попросите «нарисуй…», «поправь картинку: убери шипы», «тот же персонаж, но ночью» — модель сама составит промпт из разговора, нарисует моделью картинок основного аккаунта (соотношение сторон и размер — какие попросите), увидит результат и прокомментирует. Картинка остаётся в ответе. Генерация платная; с веб-поиском одновременно не работает.</p>
           <label class="check"><input type="checkbox" v-model="params.assistant_mode" /> 🎓 Режим ассистента — без отыгрыша</label>
           <p class="muted" style="margin:2px 0 10px">Персонаж перестаёт «оставаться в образе» и просто выполняет задачу: написать пост, разобрать код, перевести текст. Нужно потому, что в обычном режиме прямо перед вашей репликой стоит напоминание держать роль — и прикладная просьба ему проигрывает, тем сильнее, чем длиннее чат. Для одного сообщения включать тумблер не нужно: напишите <code>((текст))</code> или <code>/ooc текст</code>.</p>
@@ -10653,6 +10633,18 @@ createApp({
             <button v-if="i > 0" class="btn-danger" @click="removeAccount(i)" :aria-label="'Удалить аккаунт ' + a.name">🗑</button>
           </div>
           <div class="row"><button @click="addAccount">+ Аккаунт</button></div>
+          <!-- 2.42.0: аккаунт каждой работы — одним выбором, сохраняется сразу. -->
+          <div class="task-accounts">
+            <h4>🧭 Распределение задач по аккаунтам</h4>
+            <p class="muted gcp-small">Запрос и его файлы (видео и аудио из Media Vault) идут в проект и хранилище
+              выбранного аккаунта: копию файла TaleEngine сам загрузит через LiteLLM-прокси этого аккаунта.</p>
+            <label v-for="r in taskRoles" :key="'ta' + r.key">{{ r.label }}
+              <select :value="taskAccount(r.key)" @change="setTaskAccount(r.key, $event.target.value)" :aria-label="r.label">
+                <option value="@active">Активный аккаунт чата{{ (connection.accounts || [])[activeAccountIndex()] ? ' — ' + connection.accounts[activeAccountIndex()].name : '' }}</option>
+                <option v-for="a in (connection.accounts || [])" :key="'tao' + r.key + a.prefix" :value="a.prefix">{{ a.name }}{{ a.prefix ? ' (' + a.prefix + ')' : '' }}</option>
+              </select></label>
+            <p class="field-hint">Лимит секунд Veo на один ответ — «Генерация» → «Veo Studio».</p>
+          </div>
           <div class="hr"></div>
           <!-- Озвучка ElevenLabs для Veo Studio (2.37.0): ключи и голоса — здесь,
                без .env и перезапуска. Ключ после сохранения не показывается. -->
@@ -10693,57 +10685,8 @@ createApp({
           </div>
           <div v-else class="row"><button @click="loadVoiceCfg">Открыть настройки озвучки</button></div>
           <div class="hr"></div>
-          <!-- 2.41.0: какая модель (и аккаунт — префиксом в имени) делает каждую работу.
-               Сохраняется в базе и действует со следующего запроса — без перезапуска. -->
-          <h3>🧭 Маршрутизация задач</h3>
-          <p class="muted">Имя модели — как в прокси. С префиксом аккаунта (например <code>{{ secondPrefix() || 'префикс/' }}veo-3.1-fast-generate-001</code>)
-            работа идёт на тот аккаунт, без префикса — на основной (первый). <code>@chat</code> — текущая модель чата
-            (на активном аккаунте). Пусто — по умолчанию. Можно вписать любую модель, даже если прокси её не показывает.</p>
-          <div class="row" style="gap:6px; flex-wrap:wrap; margin-bottom:6px">
-            <button @click="refreshModels" :disabled="modelsLoading">{{ modelsLoading ? '⏳ Загружаю…' : '🔄 Обновить список моделей' }}</button>
-            <span v-if="models.length" class="muted gcp-small">моделей в прокси: {{ models.length }}</span>
-          </div>
-          <datalist id="routing-models"><option v-for="m in routingModels()" :key="m" :value="m"></option></datalist>
-          <template v-if="connection.routing">
-            <label v-for="r in routingRoles" :key="r.key">{{ r.label }}
-              <input v-model.trim="connection.routing[r.key]" list="routing-models" :placeholder="r.ph" @change="saveConnection"
-                     :aria-label="r.label" /></label>
-          </template>
-          <p class="field-hint">Лимит секунд Veo на один ответ — «Генерация» → «Veo Studio».</p>
           <label>Chrome / Chromium для печати PDF (пусто — найти самому)
             <input v-model.trim="connection.pdf_chrome" placeholder="/usr/bin/chromium" @change="saveConnection" /></label>
-          <div class="hr"></div>
-          <!-- 2.41.0: хранилище Media Vault и как модели получают файлы. -->
-          <h3>🗄 Media Vault (видео и длинное аудио)</h3>
-          <div v-if="vaultCfg">
-            <p class="muted">Файлы Vault загружаются в один бакет. Модели аккаунта-владельца читают их по <code>gs://</code>,
-              моделям других аккаунтов в режиме «авто» уходит временная подписанная https-ссылка (и повтор ссылкой,
-              если Google ответил 403).</p>
-            <label>Бакет <input v-model.trim="vaultCfg.bucket" placeholder="имя бакета (без gs://)" /></label>
-            <label>Чей это бакет (аккаунт)
-              <select v-model="vaultCfg.owner_prefix">
-                <option v-for="a in (connection.accounts || [])" :key="'vo' + a.prefix" :value="a.prefix">{{ a.name }}{{ a.prefix ? ' (' + a.prefix + ')' : '' }}</option>
-              </select></label>
-            <label>Вход Google для бакета — путь к файлу (вход gcloud или ключ сервисного аккаунта; пусто — вход сервера)
-              <input v-model.trim="vaultCfg.creds_path" placeholder="/root/.config/gcloud/application_default_credentials.json" /></label>
-            <label>…или вставьте ключ сервисного аккаунта (JSON)
-              <textarea v-model="vaultJson" rows="3" spellcheck="false" autocomplete="off"
-                        :placeholder="vaultCfg.creds_json_set ? 'Ключ сохранён (' + (vaultCfg.service_account || 'сервисный аккаунт') + '). Пусто — оставить.' : '{ &quot;type&quot;: &quot;service_account&quot;, … }'"></textarea></label>
-            <label v-if="vaultCfg.creds_json_set" class="check"><input type="checkbox" v-model="vaultClearJson" /> Удалить сохранённый ключ</label>
-            <label>Как модели получают файлы
-              <select v-model="vaultCfg.delivery">
-                <option value="auto">Авто — gs:// своим, подписанная ссылка — моделям других аккаунтов</option>
-                <option value="gs">Всегда gs://</option>
-                <option value="signed">Всегда подписанная https-ссылка</option>
-              </select></label>
-            <label>Публичный адрес TaleEngine (для ссылок без ключа сервисного аккаунта)
-              <input v-model.trim="vaultCfg.public_url" placeholder="https://chat.example.com" /></label>
-            <label>Срок ссылки, секунд <input type="number" min="300" max="604800" step="300" v-model.number="vaultCfg.link_ttl" /></label>
-            <p class="field-hint">Подпись ссылок: {{ vaultCfg.signing === 'gcs' ? 'GCS (ключ сервисного аккаунта ' + vaultCfg.service_account + ')'
-              : vaultCfg.signing === 'link' ? 'ссылка TaleEngine через публичный адрес' : 'нечем — модели других аккаунтов получат только gs://' }}</p>
-            <div class="row"><button class="btn-primary" @click="saveVaultCfg">Сохранить Vault</button></div>
-          </div>
-          <div v-else class="row"><button @click="loadVaultCfg">Открыть настройки Vault</button></div>
           <div class="hr"></div>
           <h3>Запасная модель</h3>
           <p class="muted">Если основная модель не ответила (ошибка провайдера, пустой ответ) — ход можно повторить запасной: автоматически или кнопкой «⚡ запасной моделью» в баннере ошибки.</p>

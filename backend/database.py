@@ -366,6 +366,9 @@ def _sqlite_add_missing_columns(sync_conn) -> None:
             "version": "INTEGER DEFAULT 1",
             "meta": "JSON",
         },
+        "media_items": {
+            "gcs_uris": "JSON",
+        },
         "usage_days": {
             "audio_tokens": "INTEGER DEFAULT 0",
             "long_requests": "INTEGER DEFAULT 0",
