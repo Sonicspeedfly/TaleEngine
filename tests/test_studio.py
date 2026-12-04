@@ -37,15 +37,10 @@ async def tc(tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "MEDIA_DIR", str(tmp_path / "media"))
     puts = []
 
-    async def fake_put(path, obj, mime, name="", progress_key=""):
-        puts.append(obj)
-        return "gs://main/" + obj
-
-    async def no_delete(uri, delay=3600):
-        return None
+    async def fake_put(path, mime, name, prefix, connection=None, progress_key=""):
+        puts.append(name)
+        return {"uri": "gs://main/" + name, "file_id": "f-" + name, "alias": prefix + "gemini"}
     monkeypatch.setattr(media_vault, "put_file", fake_put)
-    monkeypatch.setattr(media_vault, "delete_later", no_delete)
-    monkeypatch.setattr(media_vault, "start_gcs_upload", lambda mid: None)
     async with AsyncSessionLocal() as db:
         ch = models.Character(name="Студия")
         db.add(ch)
@@ -92,7 +87,9 @@ async def test_timeline_and_assemble_real_ffmpeg(tc, tmp_path):
     assert 4.3 < _dur(item_path) < 4.8
     kinds = {s["codec_type"]: s for s in _streams(item_path)}
     assert kinds["video"]["width"] == 1920 and kinds["video"]["height"] == 1080 and "audio" in kinds
-    assert res["segment"].startswith("gs://main/te-vault/seg/qc-") and r["media_id"] in tc.media
+    # Копия для проверки — временный файл Vault (vault://), загруженный через прокси.
+    assert res["segment"].startswith("vault://") and r["media_id"] in tc.media
+    assert any(p.startswith("qc-" + r["media_id"]) for p in tc.puts)
     lst = (await studio.run(tc, "media_list_vault", {}))["result"]["items"]
     assert {i["name"] for i in lst} >= {"a.mp4", "voice.wav", "Трейлер.mp4"}
 
@@ -143,7 +140,7 @@ async def test_veo_through_proxy_and_budget(tc, tmp_path, monkeypatch):
     assert seen["url"] == "http://proxy:4000/v1/videos"
     assert seen["data"]["model"] == studio.DEFAULT_VEO and seen["data"]["seconds"] == "8"
     assert seen["files"]["input_reference"][2] == "image/png"
-    assert r["media_id"] in tc.media and res["segment"].startswith("gs://main/te-vault/")
+    assert r["media_id"] in tc.media and res["segment"] == "vault://" + r["media_id"]
     tc.veo_budget = 12
     over = await studio.run(tc, "veo_generate_video", {"shot_name": "x", "prompt": "y", "duration_sec": 8})
     assert over["result"]["ok"] is False and "Бюджет" in over["result"]["error"]
@@ -165,12 +162,14 @@ async def test_upload_failure_keeps_paid_file(tc, tmp_path, monkeypatch):
     from backend.database import AsyncSessionLocal
 
     async def broken_put(*a, **k):
-        raise media_vault.VaultError("Не знаю бакет основного аккаунта")
+        raise media_vault.VaultError("Прокси не принял файл")
     monkeypatch.setattr(media_vault, "put_file", broken_put)
     src = tmp_path / "clip.mp4"
     _ff("-f", "lavfi", "-i", "testsrc=size=320x240:rate=25:duration=1", str(src))
     out = await studio.save_output(tc, str(src), "clip.mp4", "video", "video/mp4")
-    assert out["uri"] == "" and "Не создавай заново" in out["warning"] and out["media_id"] in tc.media
+    # Ссылка vault:// остаётся: при запросе — новая попытка копии или сжатая выжимка.
+    assert out["uri"] == "vault://" + out["media_id"] and "Не создавай заново" in out["warning"]
+    assert out["media_id"] in tc.media
     async with AsyncSessionLocal() as db:
         row = await db.get(models.MediaItem, out["media_id"])
     assert row.status == "stored" and row.gcs_status == "failed" and os.path.exists(row.path)

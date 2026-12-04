@@ -9,7 +9,8 @@
 сама решает, когда нарисовать, пишет подробный промпт из контекста, может
 взять референсы — фото из чата, прошлую картинку (для правки «убери шипы»,
 «тот же персонаж»). Картинка:
-  * генерируется моделью картинок из «Маршрутизации задач» (аккаунт — префиксом);
+  * генерируется моделью картинок на аккаунте задачи «Генерация картинок»
+    («Подключение» → «Распределение задач по аккаунтам»);
   * сразу возвращается модели — она видит результат и комментирует его в
     том же ответе;
   * сохраняется вложением ответа ассистента (галерея, скачивание), и в
@@ -265,7 +266,6 @@ class ToolContext:
                 "image": data, "mime": mime, "entry": entry}
 
     async def _inspect(self, args: dict) -> dict:
-        import asyncio
         import os
 
         from backend import media_vault, models
@@ -290,15 +290,18 @@ class ToolContext:
                 raise media_vault.VaultError("Фрагмент длиннее 15 минут — разбери частями")
             path, mime = await media_vault.cut_segment(item.path, item.kind, start, end,
                                                        str(args.get("detail") or "low"), args.get("fps") or 2)
+            # Фрагмент — во временный файл Vault с копией в хранилище аккаунта
+            # модели чата (2.42.0): ссылка vault:// станет gs:// этого аккаунта.
             try:
-                uri = await media_vault.put_file(path, f"te-vault/seg/{mid}-{int(start)}-{int(end)}"
-                                                       f"{os.path.splitext(path)[1]}", mime, item.name)
+                staged = await media_vault.stage(
+                    path, "segment", mime, f"{mid}-{int(start)}-{int(end)}{os.path.splitext(path)[1]}",
+                    self.session_id, media_vault.model_account(self.chat_model, self.connection))
             finally:
                 try:
                     os.remove(path)
                 except OSError:
                     pass
-            asyncio.get_running_loop().create_task(media_vault.delete_later(uri))
+            uri = staged["uri"]
         except Exception as exc:  # noqa: BLE001 — модель узнает причину
             return {"result": {"ok": False, "error": str(exc)[:400]}}
         fmt = media_vault.fmt_duration
@@ -345,22 +348,19 @@ class ToolContext:
 
 def pick_model(requested, connection: dict | None) -> str:
     """
-    Модель картинок (2.41.0): названная моделью чата (если это модель картинок)
-    или выбранная в «Подключении» → «Маршрутизация задач» (иначе — модель артов
-    подключения, иначе по умолчанию). Аккаунт — по префиксу в имени.
+    Модель картинок (2.42.0): названная моделью чата (если это модель картинок)
+    или модель артов подключения (иначе по умолчанию) — на аккаунте задачи
+    «Генерация картинок» из «Распределения задач по аккаунтам».
     """
     from backend import llm_gateway
 
-    from backend.studio import split_prefix
-
-    conf = (llm_gateway.role_value(connection, "image_model") or str((connection or {}).get("image_model") or "")
-            or DEFAULT_IMAGE_MODEL).strip()
+    conf = llm_gateway.task_model(connection, "image", str((connection or {}).get("image_model") or "")
+                                  or DEFAULT_IMAGE_MODEL)
     req = str(requested or "").strip()
     if req and ("image" in req or "banana" in req or "imagen" in req):
-        # Модель чата назвала свою модель картинок без аккаунта — аккаунт берём из настройки.
         if "/" in req:
             return req   # аккаунт или путь провайдера уже в имени
-        return split_prefix(conf, connection)[0] + req
+        return llm_gateway.task_model(connection, "image", req)
     return conf
 
 
