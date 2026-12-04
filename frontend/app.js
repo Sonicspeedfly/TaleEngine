@@ -104,7 +104,9 @@ const TtsPlayer = {
   mounted() {
     this._other = (e) => { if (e.detail !== this && this.$refs.a && !this.$refs.a.paused) this.$refs.a.pause(); };
     window.addEventListener("tts-play", this._other);
-    if (this.play) this.$nextTick(() => this.start());
+    // Жетон «нажали 🔊» одноразовый: при перемонтировании (смена чата, свайп
+    // туда-обратно) старый жетон не должен запускать звук сам.
+    if (this.play && Date.now() - this.play < 3000) this.$nextTick(() => this.start());
   },
   beforeUnmount() { window.removeEventListener("tts-play", this._other); },
   methods: {
@@ -1749,7 +1751,7 @@ createApp({
     // осталось за строкой списка, где ему и место.
     async selectCharacter(c) {
       this.selectedCharacterId = c.id;
-      this.charEdit = { ...c, generation_params: c.generation_params || {} };
+      this.charEdit = { ...c, generation_params: c.generation_params || {}, voice: c.voice ? JSON.parse(JSON.stringify(c.voice)) : null };
       this.chatFilterChar = c.id;
       await this.loadSessions();
     },
@@ -2833,7 +2835,7 @@ createApp({
         const c = this.characters.find((x) => x.id === s.character_id);
         if (c) {
           this.selectedCharacterId = c.id;
-          this.charEdit = { ...c, generation_params: c.generation_params || {} };
+          this.charEdit = { ...c, generation_params: c.generation_params || {}, voice: c.voice ? JSON.parse(JSON.stringify(c.voice)) : null };
           await this.loadSessions();
         }
       }
@@ -2930,7 +2932,7 @@ createApp({
     _afterFastRestore() {
       const c = this.characters.find((x) => x.id === this.selectedCharacterId);
       if (c && (!this.charEdit || this.charEdit.id !== c.id)) {
-        this.charEdit = { ...c, generation_params: c.generation_params || {} };
+        this.charEdit = { ...c, generation_params: c.generation_params || {}, voice: c.voice ? JSON.parse(JSON.stringify(c.voice)) : null };
       }
       if (this.selectedCharacterId) this.loadSessions().catch(() => {});
     },
@@ -2948,7 +2950,7 @@ createApp({
         const c = this.characters.find((x) => x.id === saved.characterId);
         if (c) {
           this.selectedCharacterId = c.id;
-          this.charEdit = { ...c, generation_params: c.generation_params || {} };
+          this.charEdit = { ...c, generation_params: c.generation_params || {}, voice: c.voice ? JSON.parse(JSON.stringify(c.voice)) : null };
           await this.loadSessions();
           const s = this.sessions.find((x) => x.id === saved.sessionId);
           if (s) { await this.openSession(s); return true; }
@@ -3425,7 +3427,7 @@ createApp({
         const fresh = this.characters.find((x) => x.id === ce.id);
         const untouched = Object.keys(was).every((k) => k === "generation_params"
           || JSON.stringify(was[k]) === JSON.stringify(ce[k]));
-        if (fresh && untouched) this.charEdit = { ...fresh, generation_params: fresh.generation_params || {} };
+        if (fresh && untouched) this.charEdit = { ...fresh, generation_params: fresh.generation_params || {}, voice: fresh.voice ? JSON.parse(JSON.stringify(fresh.voice)) : null };
       }
       this._cachedChars = null;
       this._saveListsSoon();
@@ -6594,7 +6596,8 @@ createApp({
       const data = await res.json();
       await this.loadCharacters();
       this.selectedCharacterId = data.character_id;
-      this.charEdit = this.characters.find((c) => c.id === data.character_id) || null;
+      const ce = this.characters.find((c) => c.id === data.character_id);
+      this.charEdit = ce ? { ...ce, generation_params: ce.generation_params || {}, voice: ce.voice ? JSON.parse(JSON.stringify(ce.voice)) : null } : null;
       await this.syncChatList(data.session_id);
       await this.openSession({ id: data.session_id });
       await this.loadHorae();
@@ -6991,6 +6994,7 @@ createApp({
         return;
       }
       this.ttsBusy = { ...this.ttsBusy, [m.id]: true };
+      const sent = m.content;   // озвучка — про ЭТОТ текст; сменили вариант, пока ждали, — не про него
       try {
         const body = { message_id: String(m.id) };
         if (opts.force) body.force_regenerate = true;
@@ -6998,7 +7002,8 @@ createApp({
         const res = await this.api("/voice/speak-message", { method: "POST", body: JSON.stringify(body) });
         const live = this.messages.find((x) => x.id === m.id) || m;
         live.tts = res;
-        this.ttsPlay = { ...this.ttsPlay, [m.id]: Date.now() };
+        (this._ttsSeen || (this._ttsSeen = new WeakMap())).set(Vue.toRaw(live.tts), sent);
+        if (live.content === sent) this.ttsPlay = { ...this.ttsPlay, [m.id]: Date.now() };
       } catch (e) {
         this.showToast("Озвучка: " + e.message);
       } finally {
@@ -7026,7 +7031,7 @@ createApp({
         this.elVoices = r.voices || [];
         this.elModel = r.model || "";
       } catch (e) {
-        this.elVoices = [];
+        this.elVoices = null;   // следующий фокус попробует снова
         this.elVoicesErr = e.message;
       }
     },
@@ -7039,10 +7044,15 @@ createApp({
       const v = this.charVoice();
       const found = (this.elVoices || []).find((x) => x.voice_id === id);
       v.voice_id = id;
-      if (found) {
-        v.voice_name = found.name || "";
-        if (!v.voice_description && found.description) v.voice_description = found.description;
-      }
+      v.voice_name = found ? found.name || "" : "";
+      if (found && !v.voice_description && found.description) v.voice_description = found.description;
+      this.saveCharacter();
+    },
+    manualVoiceId() {
+      const v = this.charVoice();
+      const found = (this.elVoices || []).find((x) => x.voice_id === v.voice_id);
+      if (found) v.voice_name = found.name || "";
+      else if (!v.voice_id) v.voice_name = "";
       this.saveCharacter();
     },
     voicePreviewUrl() {
@@ -7053,12 +7063,13 @@ createApp({
     async testCharVoice() {
       const c = this.charEdit;
       if (!c || this.voiceTest.busy) return;
-      this.voiceTest = { busy: true, audio: "", script: "" };
+      this.voiceTest = { busy: true, audio: "", script: "", cid: c.id };
       try {
         const r = await this.api("/voice/test", { method: "POST", body: JSON.stringify({ character_id: c.id, voice: c.voice }) });
-        this.voiceTest = { busy: false, audio: r.audio, script: r.script };
+        this.voiceTest = { busy: false, audio: r.audio, script: r.script, cid: c.id };
+        this.$nextTick(() => { const a = this.$refs.voiceTestAudio; if (a && this.charEdit && this.charEdit.id === c.id) a.play().catch(() => {}); });
       } catch (e) {
-        this.voiceTest = { busy: false, audio: "", script: "" };
+        this.voiceTest = { busy: false, audio: "", script: "", cid: c.id };
         this.showToast("Проба голоса: " + e.message);
       }
     },
@@ -10301,7 +10312,7 @@ createApp({
               </select>
               <p v-if="elVoicesErr" class="field-hint">{{ elVoicesErr }}</p>
               <div class="voice-pick">
-                <input v-model.trim="charEdit.voice.voice_id" placeholder="Voice ID вручную" @change="saveCharacter"
+                <input v-model.trim="charEdit.voice.voice_id" placeholder="Voice ID вручную" @change="manualVoiceId"
                        aria-label="Voice ID вручную" />
                 <input v-model="charEdit.voice.voice_name" placeholder="Название голоса" @change="saveCharacter"
                        aria-label="Название голоса" />
@@ -10326,11 +10337,11 @@ createApp({
                 <span>Умная эмоциональная режиссура (теги v3/v4): перед озвучкой быстрая модель расставит
                 <code>[sighs]</code>, <code>[whispers]</code>, паузы — под характер и настроение реплики</span></label>
               <div class="row voice-test">
-                <button @click="testCharVoice" :disabled="voiceTest.busy || !charEdit.voice.voice_id">
-                  {{ voiceTest.busy ? '⏳ Записываю…' : '▶ Прослушать тестовую фразу' }}</button>
+                <button @click="testCharVoice" :disabled="(voiceTest.busy && voiceTest.cid === charEdit.id) || !charEdit.voice.voice_id">
+                  {{ voiceTest.busy && voiceTest.cid === charEdit.id ? '⏳ Записываю…' : '▶ Прослушать тестовую фразу' }}</button>
               </div>
-              <div v-if="voiceTest.audio" class="voice-test-out">
-                <audio :src="voiceTest.audio" controls autoplay aria-label="Тестовая фраза"></audio>
+              <div v-if="voiceTest.audio && voiceTest.cid === charEdit.id" class="voice-test-out">
+                <audio ref="voiceTestAudio" :src="voiceTest.audio" controls aria-label="Тестовая фраза"></audio>
                 <div class="muted">«{{ voiceTest.script }}»</div>
               </div>
             </section>

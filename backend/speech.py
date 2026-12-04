@@ -87,8 +87,12 @@ _CODE_RE = re.compile(r"```.*?```", re.S)
 _HORAE_RE = re.compile(r"<horae[^>]*>.*?</horae[^>]*>", re.S | re.I)
 
 
-def clean_text(text: str) -> str:
-    """Что читать вслух: без кода, разметки Markdown, служебных тегов и ссылок."""
+def clean_text(text: str, keep_marks: bool = False) -> str:
+    """
+    Что читать вслух: без кода, разметки Markdown, служебных тегов и ссылок.
+    keep_marks — оставить *звёздочки*/_подчёркивания_: по ним режиссёр
+    отличает действия персонажа от прямой речи.
+    """
     t = _HORAE_RE.sub("", text or "")
     t = _CODE_RE.sub("", t)
     t = re.sub(r"<[^>]{1,200}>", "", t)                      # HTML
@@ -97,7 +101,8 @@ def clean_text(text: str) -> str:
     t = re.sub(r"https?://\S+", "", t)
     t = re.sub(r"^\s{0,3}#{1,6}\s*", "", t, flags=re.M)      # заголовки
     t = re.sub(r"^\s*[-*+]\s+", "", t, flags=re.M)           # маркеры списков
-    t = re.sub(r"[*_~`]+", "", t)                            # выделение
+    if not keep_marks:
+        t = re.sub(r"[*_~`]+", "", t)                        # выделение
     t = re.sub(r"[ \t]+", " ", t)
     t = re.sub(r"\n{3,}", "\n\n", t)
     return t.strip()
@@ -171,14 +176,25 @@ def _primary_connection(connection: dict) -> tuple[dict, str]:
     return conn, media_vault.assert_primary(model)
 
 
-async def direct(text: str, character, cv: dict, connection: dict, model_tts: str) -> str:
-    """Расставить аудио-теги быстрой моделью основного аккаунта. Сбой — исходный текст."""
+async def direct(raw: str, character, cv: dict, connection: dict, model_tts: str) -> str:
+    """
+    Расставить аудио-теги быстрой моделью основного аккаунта. Длинную реплику —
+    кусками (ответ не обрежется лимитом вывода). Сбой куска — его чистый текст.
+    """
+    conn, model = _primary_connection(connection)
+    soft = clean_text(raw, keep_marks=True)
+    if not model:
+        return clean_text(raw)
+    parts = chunks(soft, 3000)
+    done = await asyncio.gather(*(_direct_one(p, character, cv, conn, model, model_tts) for p in parts))
+    return "\n\n".join(d for d in done if d)
+
+
+async def _direct_one(text: str, character, cv: dict, conn: dict, model: str, model_tts: str) -> str:
     from backend import llm_gateway
     from backend.schemas import GenerationParams
 
-    conn, model = _primary_connection(connection)
-    if not model:
-        return text
+    plain_src = re.sub(r"[*_~`]+", "", text).strip()
     extra = ("; звуки окружения тоже можно тегом: [door creaks], [rain]"
              if model_tts.startswith("eleven_v4") else "")
     system = DIRECT_PROMPT.format(
@@ -186,19 +202,22 @@ async def direct(text: str, character, cv: dict, connection: dict, model_tts: st
         personality=(getattr(character, "personality", "") or "")[:800] or "—",
         voice_description=cv.get("voice_description") or "—")
     try:
-        out = await asyncio.wait_for(llm_gateway.complete(
-            [{"role": "system", "content": system}, {"role": "user", "content": text}],
-            GenerationParams(model=model, temperature=0.4, max_tokens=4000), conn, kind="tts_direct"), 90)
+        with llm_gateway.finish_reason_probe() as probe:
+            out = await asyncio.wait_for(llm_gateway.complete(
+                [{"role": "system", "content": system}, {"role": "user", "content": text}],
+                GenerationParams(model=model, temperature=0.4, max_tokens=8000), conn, kind="tts_direct"), 90)
     except asyncio.CancelledError:
         raise
     except Exception as exc:  # noqa: BLE001 — режиссура необязательна
         log.info("Режиссура озвучки не удалась: %s", exc)
-        return text
-    out = (out or "").strip().strip("«»\"").strip()
+        return plain_src
+    if llm_gateway.is_length_finish(probe.get("finish_reason")):
+        return plain_src   # ответ оборван лимитом — хвост реплики потерялся бы
+    out = re.sub(r"[*_~`]+", "", (out or "").strip().strip("«»\"")).strip()
     # Защита от «пересказа»: ответ сильно короче/длиннее исходника — берём исходник.
     plain = re.sub(r"\[[^\]]{1,60}\]", "", out)
-    if not out or len(plain) < len(text) * 0.5 or len(plain) > len(text) * 1.6 + 200:
-        return text
+    if not out or len(plain) < len(plain_src) * 0.5 or len(plain) > len(plain_src) * 1.6 + 200:
+        return plain_src
     return out
 
 
@@ -241,7 +260,7 @@ async def message_character(db, msg, sess):
     if sess is not None and sess.is_group:
         rows = (await db.execute(select(models.Character).join(
             models.GroupMember, models.GroupMember.character_id == models.Character.id).where(
-            models.GroupMember.session_id == sess.id))).scalars().all()
+            models.GroupMember.session_id == sess.id).order_by(models.GroupMember.id))).scalars().all()
         name = (msg.speaker_name or "").strip().lower()
         return next((c for c in rows if (c.name or "").strip().lower() == name), rows[0] if rows else None)
     return await db.get(models.Character, sess.character_id) if sess and sess.character_id else None
@@ -252,8 +271,8 @@ def brief(msg) -> dict | None:
     t = msg.tts if isinstance(getattr(msg, "tts", None), dict) else None
     if not t or not t.get("media_id"):
         return None
-    if t.get("text_hash") != text_hash(clean_text(msg.content or "")) and not t.get("custom"):
-        return None
+    if (t.get("base_hash") or t.get("text_hash")) != text_hash(clean_text(msg.content or "")):
+        return None   # текст реплики сменился (свайп, правка) — эта озвучка не про него
     return {"audio_url": f"/api/media/v/{t['media_id']}", "media_id": t["media_id"],
             "duration_sec": t.get("duration_sec"), "directed_script": t.get("script") or "",
             "voice_name": t.get("voice_name") or "", "model": t.get("model") or ""}
@@ -265,44 +284,58 @@ async def speak_message(db, msg, sess, user, connection: dict, *, custom_text: s
     from backend import drafts, media_vault, models, voice
 
     lock = _locks.setdefault(msg.id, asyncio.Lock())
-    async with lock:   # двойной клик не платит дважды: второй дождётся первого и возьмёт кэш
-        await db.refresh(msg)
-        character = await message_character(db, msg, sess)
-        cv = char_voice(getattr(character, "voice", None))
-        if not cv["voice_id"]:
-            raise SpeechError("У персонажа не выбран голос — вкладка «Персонаж» → «🎙 Голос персонажа».")
-        source = clean_text(custom_text if custom_text is not None else msg.content)
-        if not source:
-            raise SpeechError("Озвучивать нечего: в сообщении нет текста.")
-        if len(source) > MAX_TEXT_CHARS:
-            raise SpeechError(f"Слишком длинное сообщение для озвучки (больше {MAX_TEXT_CHARS} символов).")
-        h = text_hash(source)
-        old = msg.tts if isinstance(msg.tts, dict) else {}
-        if (not force and old.get("media_id") and old.get("text_hash") == h
-                and old.get("voice_id") == cv["voice_id"]):
-            item = await db.get(models.MediaItem, old["media_id"])
-            if item is not None and item.path and os.path.exists(item.path):
-                return {**brief_from(old), "cached": True}
+    try:
+        async with lock:   # двойной клик не платит дважды: второй дождётся первого и возьмёт кэш
+            return await _speak_locked(db, msg, sess, user, connection, custom_text, force)
+    finally:
+        if not lock.locked() and not getattr(lock, "_waiters", None):
+            _locks.pop(msg.id, None)
 
-        cfg = await voice.load(db)
-        key = voice.active_key(cfg)
-        if not key:
-            raise SpeechError("Нет ключа ElevenLabs — добавьте его во вкладке «Подключение».")
-        model = cfg.get("model") or voice.DEFAULT_MODEL
-        if custom_text is not None:
-            script = source                                   # свой текст — как есть, без режиссуры
-        elif cv["directing_enabled"] and model in voice.TAG_MODELS:
-            script = await direct(source, character, cv, connection, model)
-        else:
-            script = source
-        if model not in voice.TAG_MODELS:
-            script = re.sub(r"\[[a-zA-Z][^\]]{0,60}\]\s*", "", script).strip() or source
-        audio = await synth(key, cv["voice_id"], script, model, cv["voice_settings"])
-        if not audio:
-            raise SpeechError("ElevenLabs вернул пустой звук.")
 
-        mid = media_vault.new_id()
-        path = os.path.join(_speech_dir(), f"{msg.id}-{mid}.mp3")
+async def _speak_locked(db, msg, sess, user, connection, custom_text, force) -> dict:
+    from backend import drafts, media_vault, models, voice
+
+    await db.refresh(msg)
+    character = await message_character(db, msg, sess)
+    cv = char_voice(getattr(character, "voice", None))
+    if not cv["voice_id"]:
+        raise SpeechError("У персонажа не выбран голос — вкладка «Персонаж» → «🎙 Голос персонажа».")
+    raw = custom_text if custom_text is not None else msg.content
+    source = clean_text(raw)
+    base_hash = text_hash(clean_text(msg.content or ""))
+    if not source:
+        raise SpeechError("Озвучивать нечего: в сообщении нет текста.")
+    if len(source) > MAX_TEXT_CHARS:
+        raise SpeechError(f"Слишком длинное сообщение для озвучки (больше {MAX_TEXT_CHARS} символов).")
+    h = text_hash(source)
+    old = msg.tts if isinstance(msg.tts, dict) else {}
+    if (not force and old.get("media_id") and old.get("text_hash") == h
+            and (old.get("base_hash") or old.get("text_hash")) == base_hash
+            and old.get("voice_id") == cv["voice_id"]):
+        item = await db.get(models.MediaItem, old["media_id"])
+        if item is not None and item.path and os.path.exists(item.path):
+            return {**brief_from(old), "cached": True}
+
+    cfg = await voice.load(db)
+    key = voice.active_key(cfg)
+    if not key:
+        raise SpeechError("Нет ключа ElevenLabs — добавьте его во вкладке «Подключение».")
+    model = cfg.get("model") or voice.DEFAULT_MODEL
+    if custom_text is not None:
+        script = source                                   # свой текст — как есть, без режиссуры
+    elif cv["directing_enabled"] and model in voice.TAG_MODELS:
+        script = await direct(raw, character, cv, connection, model)
+    else:
+        script = source
+    if model not in voice.TAG_MODELS:
+        script = re.sub(r"\[[a-zA-Z][^\]]{0,60}\]\s*", "", script).strip() or source
+    audio = await synth(key, cv["voice_id"], script, model, cv["voice_settings"])
+    if not audio:
+        raise SpeechError("ElevenLabs вернул пустой звук.")
+
+    mid = media_vault.new_id()
+    path = os.path.join(_speech_dir(), f"{msg.id}-{mid}.mp3")
+    try:
         await asyncio.to_thread(lambda: open(path, "wb").write(audio))
         dur = await media_vault.probe_duration_ms(path)
         name = f"{(getattr(character, 'name', '') or 'Озвучка')[:60]} — сообщение {msg.id}.mp3"
@@ -311,12 +344,23 @@ async def speak_message(db, msg, sess, user, connection: dict, *, custom_text: s
                                 status="stored", duration_ms=dur, gcs_status="local"))
         old_mid = old.get("media_id")
         msg.tts = {"media_id": mid, "voice_id": cv["voice_id"], "voice_name": cv["voice_name"],
-                   "text_hash": h, "custom": custom_text is not None, "script": script, "model": model,
-                   "duration_sec": round((dur or 0) / 1000, 2) or None}
+                   "text_hash": h, "base_hash": base_hash, "custom": custom_text is not None, "script": script,
+                   "model": model, "duration_sec": round((dur or 0) / 1000, 2) or None}
         await db.commit()
-        if old_mid and old_mid != mid:
-            await _drop_item(db, old_mid)
-        return {**brief_from(msg.tts), "cached": False}
+    except BaseException:
+        # Сообщение удалили посреди озвучки, сбой записи… — файл-сироту не оставляем.
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+        try:
+            await db.rollback()
+        except Exception:  # noqa: BLE001
+            pass
+        raise
+    if old_mid and old_mid != mid:
+        await _drop_item(db, old_mid)
+    return {**brief_from(msg.tts), "cached": False}
 
 
 def brief_from(t: dict) -> dict:
@@ -381,7 +425,8 @@ async def sample(db, character, cv: dict, connection: dict) -> dict:
         raise
     except Exception as exc:  # noqa: BLE001
         log.info("Проба голоса: фраза не сочинилась: %s", exc)
-    script = clean_text(script or "").splitlines()[0][:200] if (script or "").strip() else ""
+    lines = [ln for ln in clean_text(script or "").splitlines() if ln.strip()]
+    script = lines[0][:200] if lines else ""
     if not script:
         script = ("[warmly] " if tagged else "") + "Привет! Вот так звучит мой голос."
     if not tagged:

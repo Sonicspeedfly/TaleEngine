@@ -201,3 +201,31 @@ def test_settings_per_model_and_text_cleanup():
     assert t == "Глава\nулыбается Привет, сайт!"
     parts = speech.chunks("Фраза. " * 2000, 4000)
     assert len(parts) > 1 and all(len(p) <= 4000 for p in parts)
+
+
+def test_director_sees_actions_truncation_falls_back_custom_follows_text(client, eleven, monkeypatch):
+    ch, sid, mid = _setup(client)
+    try:
+        client.post("/api/voice/speak-message", json={"message_id": mid})
+        # Режиссёр получает «*усмехается*» со звёздочками — понимает, что это действие.
+        assert "*усмехается*" in eleven["llm"][0]["messages"][-1]["content"]
+
+        # Ответ режиссёра оборван лимитом вывода — озвучиваем чистый текст, а не обрубок.
+        async def cut(messages, params=None, connection=None, kind="service"):
+            box = llm_gateway._FINISH_PROBE.get()
+            if box is not None:
+                box["finish_reason"] = "length"
+            return "[sighs] Опять"
+        monkeypatch.setattr(llm_gateway, "complete", cut)
+        r = client.post("/api/voice/speak-message", json={"message_id": mid, "force_regenerate": True}).json()
+        assert r["directed_script"] == "усмехается Опять ты? Ну, садись."
+
+        # Своя озвучка — только для того текста реплики, под который её делали.
+        client.post("/api/voice/speak-message", json={"message_id": mid, "custom_text": "[whispers] Тише."})
+        m = next(x for x in client.get(f"/api/sessions/{sid}/messages").json() if x["id"] == mid)
+        assert m["tts"]["directed_script"] == "[whispers] Тише."
+        client.patch(f"/api/messages/{mid}", json={"content": "Совсем другой текст."})
+        m = next(x for x in client.get(f"/api/sessions/{sid}/messages").json() if x["id"] == mid)
+        assert m["content"] == "Совсем другой текст." and m["tts"] is None
+    finally:
+        _cleanup(client)
