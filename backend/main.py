@@ -19,6 +19,7 @@ import hashlib
 import hmac
 import json
 import logging
+import os
 import re
 import time
 import urllib.parse
@@ -67,6 +68,7 @@ from backend import (
     knowledge,
     llm_gateway,
     media_refs,
+    media_vault,
     memory_service,
     messenger,
     models,
@@ -99,6 +101,7 @@ from backend.database import AsyncSessionLocal, get_session, init_db
 from backend.generation import generation_manager
 from backend.horae_memory import build_context_from_db, messages_to_history_db
 from backend.llm_gateway import (
+    account_prefix,
     build_user_content,
     complete,
     generate_image,
@@ -201,6 +204,9 @@ async def lifespan(app: FastAPI):
         except Exception:  # noqa: BLE001 — без ссылок всё работает как раньше
             logger.exception("Не удалось загрузить состояние хранилища файлов")
     media_refs.uploader.start()
+    # Media Vault: копии в Google, прерванные перезапуском, — заново; брошенные
+    # загрузки и файлы удалённых сообщений — с диска и из бакета (2.32.0).
+    media_vault.start_background()
     # Сжатые копии аватарок и фонов, которых ещё нет (база из прошлых версий) —
     # фоном, по одной: до их готовности списки отдают исходники, как раньше.
     _spawn_bg(images.backfill())
@@ -223,6 +229,7 @@ async def lifespan(app: FastAPI):
         await asyncio.gather(*(generation_manager.wait_done(j, 8) for j in running),
                              return_exceptions=True)
     await media_refs.uploader.stop()
+    await media_vault.stop_background()
     await telegram_runtime.stop()
     # Даём фоновым задачам дозавершиться (обычно это быстрые чтения БД);
     # зависших — отменяем. Резкая отмена посреди SQL-запроса опасна, поэтому
@@ -1740,8 +1747,12 @@ def _att_meta(a: dict) -> dict:
     # v — версия файла (его blob): клиент добавляет её к ссылке на вложение.
     # После правки вложений (2.15.0) под тем же индексом может оказаться другой
     # файл, а браузер держит /att/{idx} в кэше неделю.
-    return {"type": a.get("type"), "mime": a.get("mime"), "name": a.get("name"), "size": size,
-            "v": a.get("blob_id")}
+    out = {"type": a.get("type"), "mime": a.get("mime"), "name": a.get("name"), "size": size,
+           "v": a.get("blob_id")}
+    if media_vault.is_vault(a):
+        # Media Vault (2.32.0): файл отдаётся /api/media/v/{media_id}, с перемоткой.
+        out.update(media_id=a["media_id"], duration_ms=a.get("duration_ms"))
+    return out
 
 
 def _utcnow():
@@ -2701,6 +2712,166 @@ async def write_connection(
     return conn
 
 
+# ==================== MEDIA VAULT: БОЛЬШИЕ ВИДЕО И АУДИО (2.32.0) ====================
+async def _vault_user(db, token: str = "", x_user_token: str | None = None):
+    """Пользователь для <video src>/fetch: заголовок или ?token= (как у вложений)."""
+    if admin_service.security_cache().get("accounts_enabled"):
+        return await accounts.user_from_token(db, x_user_token or token)
+    return None
+
+
+async def _vault_item(db, media_id: str, user, *, write: bool = False):
+    """Файл Vault, если он есть и доступен этому пользователю (чат или владелец)."""
+    if not media_vault.valid_id(media_id):
+        raise HTTPException(404, "Файл не найден")
+    item = await db.get(models.MediaItem, media_id)
+    if item is None:
+        raise HTTPException(404, "Файл не найден")
+    own = item.owner_id == drafts.owner_of(user)
+    if write and not own:
+        raise HTTPException(403, "Это не ваш файл")
+    if not own and not await _can_access_session(db, await db.get(models.ChatSession, item.session_id), user):
+        raise HTTPException(403, "Нет доступа к этому файлу")
+    return item
+
+
+@app.post("/api/media/upload/init")
+async def vault_upload_init(payload: dict, user=Depends(current_user), db: AsyncSession = Depends(get_session)):
+    """Начать загрузку большого видео/аудио кусками: ответ — media_id и размер куска."""
+    try:
+        session_id = int(payload.get("session_id") or 0)
+        size = int(payload.get("size") or 0)
+    except (TypeError, ValueError):
+        raise HTTPException(422, "Нужны session_id и size")
+    name = str(payload.get("name") or "файл")[:300]
+    mime = str(payload.get("mime") or "application/octet-stream")[:200]
+    sess = await db.get(models.ChatSession, session_id)
+    if not await _can_access_session(db, sess, user):
+        raise HTTPException(403, "Нет доступа к этому чату")
+    kind = media_vault.kind_of(mime)
+    if kind not in ("video", "audio"):
+        raise HTTPException(422, "Через Media Vault загружаются только видео и аудио")
+    if size <= 0 or size > media_vault.max_bytes():
+        raise HTTPException(413, f"Файл больше {settings.MEDIA_VAULT_MAX_MB} МБ")
+    mid = media_vault.new_id()
+    item = models.MediaItem(id=mid, session_id=session_id, owner_id=drafts.owner_of(user), kind=kind,
+                            mime=mime, name=name, size=size, received=0, path=media_vault.part_path(mid))
+    db.add(item)
+    await db.commit()
+    await asyncio.to_thread(lambda: open(item.path, "wb").close())
+    return {**media_vault.serialize(item), "chunk_size": media_vault.CHUNK_MB * 1024 * 1024}
+
+
+@app.put("/api/media/upload/{media_id}")
+async def vault_upload_chunk(media_id: str, offset: int, request: Request, user=Depends(current_user),
+                             db: AsyncSession = Depends(get_session)):
+    """Очередной кусок файла. offset должен совпасть с уже принятым — иначе 409 с received."""
+    item = await _vault_item(db, media_id, user, write=True)
+    if item.status != "receiving":
+        raise HTTPException(409, detail={"detail": "Загрузка уже завершена", "received": item.received})
+    if offset != item.received:
+        raise HTTPException(409, detail={"detail": "Не тот кусок", "received": item.received})
+    # Кусок не больше CHUNK_MB и не за объявленный размер — проверяем ДО чтения
+    # (Content-Length) и по ходу чтения: целиком в память ничего лишнего.
+    limit = min(media_vault.CHUNK_MB * 1024 * 1024, item.size - item.received)
+    try:
+        declared = int(request.headers.get("content-length") or 0)
+    except ValueError:
+        declared = 0
+    if declared > limit:
+        raise HTTPException(413, "Кусок больше допустимого или выходит за размер файла")
+    parts, got = [], 0
+    async for piece in request.stream():
+        got += len(piece)
+        if got > limit:
+            raise HTTPException(413, "Кусок больше допустимого или выходит за размер файла")
+        parts.append(piece)
+    body = b"".join(parts)
+    if not body:
+        return media_vault.serialize(item)
+
+    def _write():
+        with open(item.path, "r+b") as fh:
+            fh.seek(offset)
+            fh.write(body)
+            fh.truncate(offset + len(body))
+    await asyncio.to_thread(_write)
+    item.received = offset + len(body)
+    await db.commit()
+    return media_vault.serialize(item)
+
+
+@app.get("/api/media/upload/{media_id}")
+async def vault_upload_state(media_id: str, user=Depends(current_user), db: AsyncSession = Depends(get_session)):
+    """Сколько уже принято (для докачки после обрыва) и что с копией в Google."""
+    return media_vault.serialize(await _vault_item(db, media_id, user))
+
+
+@app.post("/api/media/upload/{media_id}/complete")
+async def vault_upload_complete(media_id: str, user=Depends(current_user), db: AsyncSession = Depends(get_session)):
+    """Файл принят целиком: собрать, узнать длительность, начать копию в Google."""
+    item = await _vault_item(db, media_id, user, write=True)
+    if item.status == "stored":
+        return media_vault.serialize(item)
+    if item.received != item.size:
+        raise HTTPException(409, detail={"detail": "Файл принят не целиком", "received": item.received})
+    final = media_vault.final_path(item.id, item.name)
+    await asyncio.to_thread(os.replace, item.path, final)
+    item.path, item.status = final, "stored"
+    item.duration_ms = await media_vault.probe_duration_ms(final)
+    await db.commit()
+    media_vault.start_gcs_upload(item.id)
+    return media_vault.serialize(item)
+
+
+@app.get("/api/media/v/{media_id}/info")
+async def vault_info(media_id: str, token: str = "", x_user_token: str | None = Header(default=None),
+                     db: AsyncSession = Depends(get_session)):
+    item = await _vault_item(db, media_id, await _vault_user(db, token, x_user_token))
+    return media_vault.serialize(item)
+
+
+@app.get("/api/media/v/{media_id}")
+async def vault_file(media_id: str, request: Request, token: str = "",
+                     x_user_token: str | None = Header(default=None), db: AsyncSession = Depends(get_session)):
+    """Сам файл для плеера — с Range (перемотка видео без скачивания целиком)."""
+    item = await _vault_item(db, media_id, await _vault_user(db, token, x_user_token))
+    if item.status != "stored" or not os.path.exists(item.path):
+        raise HTTPException(404, "Файл ещё не загружен")
+    size = os.path.getsize(item.path)
+    start, end = 0, size - 1
+    rng = request.headers.get("range", "")
+    m = re.match(r"bytes=(\d*)-(\d*)$", rng.strip())
+    partial = bool(m and (m.group(1) or m.group(2)))
+    if partial:
+        if m.group(1):
+            start = int(m.group(1))
+            end = min(int(m.group(2)), size - 1) if m.group(2) else size - 1
+        else:
+            start = max(0, size - int(m.group(2)))
+        if start >= size or start > end:
+            return Response(status_code=416, headers={"Content-Range": f"bytes */{size}"})
+    path = item.path
+
+    def chunks():
+        with open(path, "rb") as fh:
+            fh.seek(start)
+            left = end - start + 1
+            while left > 0:
+                data = fh.read(min(1024 * 1024, left))
+                if not data:
+                    break
+                left -= len(data)
+                yield data
+
+    headers = {"Accept-Ranges": "bytes", "Content-Length": str(end - start + 1),
+               "Cache-Control": "private, max-age=604800"}
+    if partial:
+        headers["Content-Range"] = f"bytes {start}-{end}/{size}"
+    return StreamingResponse(chunks(), status_code=206 if partial else 200, media_type=item.mime,
+                             headers=headers)
+
+
 # ==================== ФАЙЛЫ ДЛЯ МОДЕЛИ (ССЫЛКИ НА ХРАНИЛИЩЕ) ====================
 _media_probe_at: dict[str, float] = {}
 
@@ -3401,7 +3572,7 @@ async def canvas_generate(
         raise HTTPException(403, "Нет доступа к этому чату")
     prompt = (payload.get("prompt") or "").strip()
     raw_atts = payload.get("attachments") or []
-    attachments = [AttachmentIn(**a) for a in raw_atts]
+    attachments = await _resolve_vault(session_id, user, [AttachmentIn(**a) for a in raw_atts])
     if not prompt and not attachments:
         raise HTTPException(400, "Пустой запрос")
 
@@ -4764,15 +4935,62 @@ class DraftFileMissing(HTTPException):
         })
 
 
+async def _resolve_vault(session_id: int, user, atts) -> list:
+    """
+    Файлы Media Vault (media_id) — проверить, что файл из ЭТОГО чата и этого
+    пользователя, и подставить ссылку gs:// (2.32.0). ref_uri и vault_meta от
+    клиента не принимаются никогда: их ставит только сервер.
+    """
+    atts = list(atts or [])
+    for a in atts:
+        a.ref_uri, a.vault_meta = None, None
+    ids = [a.media_id for a in atts if a.media_id]
+    if not ids:
+        return atts
+
+    async def _rows():
+        async with AsyncSessionLocal() as db:
+            rows = {i.id: i for i in (await db.execute(select(models.MediaItem).where(
+                models.MediaItem.id.in_(ids), models.MediaItem.session_id == session_id))).scalars().all()}
+            return rows, await get_connection(db)
+
+    rows, conn = await _rows()
+    for mid in ids:
+        item = rows.get(mid)
+        if item is None or item.status != "stored" or item.owner_id != drafts.owner_of(user):
+            raise HTTPException(422, "Файл не найден в этом чате — загрузите его заново")
+    if any(rows[m].gcs_status == "uploading" for m in ids):
+        # Копия в Google почти готова (браузер ждёт её до отправки) — коротко ждём.
+        for mid in ids:
+            await media_vault.wait_ready(mid, 120)
+        rows, conn = await _rows()
+    prefix = account_prefix(conn)
+    for a in atts:
+        if not a.media_id:
+            continue
+        item = rows[a.media_id]
+        meta = media_vault.meta_of(item)
+        a.type, a.mime, a.name, a.data, a.draft_fid = meta["type"], item.mime, item.name, "", None
+        if prefix:
+            meta["why"] = ("файлы Media Vault лежат в хранилище ОСНОВНОГО аккаунта, а ответ идёт через "
+                           "другой — переключитесь на «Основной»")
+        elif not meta.get("uri"):
+            meta["why"] = "копия в хранилище Google не готова" + (f" ({item.gcs_error[:200]})" if item.gcs_error else "")
+        a.ref_uri = None if meta.get("why") else meta["uri"]
+        a.vault_meta = meta
+    return atts
+
+
 async def _resolve_draft_refs(session_id: int, user, atts) -> list:
     """
     Вложения-ссылки на файлы черновика (draft_fid) — в обычные: байты берём из
     черновика ЭТОГО чата у ЭТОГО пользователя. Файл уже на сервере, поэтому
     сообщение с ним уходит мгновенно, без второй загрузки (2.20.0).
     """
+    atts = await _resolve_vault(session_id, user, atts)
     refs = [a.draft_fid for a in atts or [] if getattr(a, "draft_fid", None)]
     if not refs:
-        if any(not a.data for a in atts or []):
+        if any(not a.data and not a.media_id for a in atts or []):
             raise HTTPException(422, "Пустое вложение: нет ни данных, ни файла черновика")
         return list(atts or [])
     async with AsyncSessionLocal() as db:
@@ -4785,6 +5003,9 @@ async def _resolve_draft_refs(session_id: int, user, atts) -> list:
         raise DraftFileMissing(missing)
     out = []
     for a in atts:
+        if a.media_id:
+            out.append(a)
+            continue
         if not getattr(a, "draft_fid", None):
             if not a.data:
                 raise HTTPException(422, "Пустое вложение: нет ни данных, ни файла черновика")

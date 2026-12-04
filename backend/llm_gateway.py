@@ -87,6 +87,16 @@ def _attachment_data_uri(att: AttachmentIn, default_mime: str) -> str:
 
 def _content_from_attachment(att: AttachmentIn) -> dict:
     """Превращает вложение в content-блок формата OpenAI/LiteLLM."""
+    if getattr(att, "media_id", None):
+        # Media Vault (2.32.0): большое видео/аудио — только ссылкой gs://
+        # из хранилища основного аккаунта, никогда base64.
+        if att.ref_uri:
+            from backend.media_refs import ref_block
+
+            return ref_block(att.ref_uri, att.mime or "video/mp4")
+        why = (att.vault_meta or {}).get("why") or "его копии в хранилище Google нет"
+        return {"type": "text", "text": f"[Файл «{att.name or 'файл'}» модели не передан: {why}. "
+                                        "Скажи об этом пользователю и не описывай файл по догадке.]"}
     kind = att.type
     mime = (att.mime or "").lower().split(";")[0].strip()
     # Старые записи: до появления типа "video" фронтенд помечал видео (и любые
@@ -1077,6 +1087,13 @@ async def _stream_once(
     # обычных дефолтов — см. sampling_overrides выше.
     call_kwargs.update(_SAMPLING_OVERRIDES.get() or {})
     _apply_connection(call_kwargs, params, connection)
+    # Media Vault (2.32.0): файлы Vault лежат в хранилище ОСНОВНОГО аккаунта и
+    # через второй аккаунт не уходят никогда — ни на ходу, ни при
+    # перегенерации, «Продолжить», в группе или запасной моделью «acc2/…».
+    from backend import media_vault
+
+    call_kwargs["messages"] = media_vault.guard_messages(call_kwargs["messages"], call_kwargs.get("model", ""),
+                                                         connection)
 
     # Рассуждения (thinking): уровень пользователя или авто-включение при файлах.
     # LiteLLM транслирует reasoning_effort в thinkingBudget Gemini.

@@ -580,8 +580,20 @@ def _collect_user_attachments(msgs, skip: set | None = None, old: set | None = N
 
     blocks: list[dict] = []
     newest_id = user_msgs[-1].id
+    from backend import media_vault
+    from backend.media_refs import ref_block
+
     for m in user_msgs:  # хронологический порядок
         for a in (m.attachments or []):
+            if media_vault.is_vault(a):
+                # Media Vault (2.32.0): последняя реплика — ссылкой, старые — тегом.
+                if m.id == newest_id and a.get("uri"):
+                    blocks.append({"type": "text", "text": f"[Файл в ПОСЛЕДНЕМ сообщении: «{a.get('name') or 'файл'}» — "
+                                                           f"{kinds.get(a.get('type'), 'файл')}]"})
+                    blocks.append(ref_block(a["uri"], a.get("mime") or "video/mp4"))
+                else:
+                    blocks.append({"type": "text", "text": media_vault.vault_tag(a)})
+                continue
             # Файлы последней реплики — «отвечаемые» (priority 2): идут всегда.
             ph = placeholder(a, priority=2 if m.id == newest_id else 0)
             if ph is None:
