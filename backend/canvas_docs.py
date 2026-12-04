@@ -71,12 +71,19 @@ def boilerplate(title: str, template: str) -> str:
 HEAD_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*#*\s*$")
 
 
+def _fence(line: str) -> str:
+    """Ограждение блока кода: ``` или ~~~ (возвращает его вид)."""
+    st = line.strip()
+    return st[:3] if st.startswith(("```", "~~~")) else ""
+
+
 def _heading_lines(lines: list[str]) -> list[tuple[int, int, str]]:
     """(номер строки, уровень, текст) всех заголовков вне блоков кода."""
-    out, fence = [], False
+    out, fence = [], ""
     for i, ln in enumerate(lines):
-        if ln.strip().startswith("```"):
-            fence = not fence
+        mark = _fence(ln)
+        if mark and (not fence or mark == fence):
+            fence = "" if fence else mark
             continue
         if fence:
             continue
@@ -120,10 +127,16 @@ def find_section(content: str, target: str) -> dict | None:
     n = _norm(tgt)
     if not n:
         return None
-    for test in (lambda h: h == n, lambda h: h.startswith(n) or n.startswith(h), lambda h: n in h):
-        hit = next((x for x in secs if _norm(x["heading"]) and test(_norm(x["heading"]))), None)
-        if hit:
-            return hit
+    exact = [x for x in secs if _norm(x["heading"]) == n]
+    if exact:
+        return exact[0]
+    # Запасной путь — только однозначное начало заголовка (≥ 4 символов) и не
+    # титул документа: «Результаты» не должен попадать в «# Результаты исследования»
+    # (замена стёрла бы весь документ), а «Персонажи второго плана» — в «Персонажи».
+    if len(n) >= 4:
+        pre = [x for x in secs if x["level"] > 1 and _norm(x["heading"]).startswith(n)]
+        if len(pre) == 1:
+            return pre[0]
     return None
 
 
@@ -217,6 +230,7 @@ def media_ids(content: str) -> list[str]:
 
 # ================================ Markdown → блоки ================================
 
+_PB = ("<!-- pagebreak -->", "\\pagebreak", "<!--pagebreak-->")
 _IMG_LINE = re.compile(r'^!\[([^\]]*)\]\((\S+?)(?:\s+"([^"]*)")?\)\s*$')
 _TABLE_SEP = re.compile(r"^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$")
 _LIST = re.compile(r"^(\s*)([-*+]|\d+[.)])\s+(.*)$")
@@ -242,17 +256,18 @@ def parse(content: str) -> list[dict]:
         if not st:
             i += 1
             continue
-        if st.startswith("```"):
+        if _fence(st):
+            mark = _fence(st)
             lang = st[3:].strip()
             code = []
             i += 1
-            while i < n and not lines[i].strip().startswith("```"):
+            while i < n and _fence(lines[i]) != mark:
                 code.append(lines[i])
                 i += 1
             blocks.append({"t": "code", "lang": lang, "text": "\n".join(code)})
             i += 1
             continue
-        if st in ("<!-- pagebreak -->", "\\pagebreak", "<!--pagebreak-->"):
+        if st in _PB:
             blocks.append({"t": "pb"})
             i += 1
             continue
@@ -325,8 +340,8 @@ def parse(content: str) -> list[dict]:
         i += 1
         while i < n:
             nx = lines[i].strip()
-            if (not nx or nx.startswith(("```", ">")) or HEAD_RE.match(nx) or _IMG_LINE.match(nx)
-                    or _LIST.match(lines[i]) or nx == "<!-- pagebreak -->"
+            if (not nx or nx.startswith(("```", "~~~", ">")) or HEAD_RE.match(nx) or _IMG_LINE.match(nx)
+                    or _LIST.match(lines[i]) or nx in _PB or re.fullmatch(r"(-{3,}|\*{3,}|_{3,})", nx)
                     or ("|" in nx and i + 1 < n and _TABLE_SEP.match(lines[i + 1]))):
                 break
             para.append(nx)
@@ -373,16 +388,27 @@ def inline(text: str, flags: frozenset = frozenset()) -> list[tuple[str, frozens
 # ================================ HTML ================================
 
 def _safe_url(u: str) -> str:
+    """Ссылка в экспорте: только http(s), mailto и якоря. Локальные пути — нет."""
     u = (u or "").strip()
-    return u if re.match(r"^(https?://|/|#|data:image/|mailto:)", u, re.I) else "#"
+    return u if re.match(r"^(https?://|#|mailto:)", u, re.I) else "#"
+
+
+def _img_html(src: str, alt: str) -> str:
+    """
+    Картинка в экспорте — только встроенная (data:image). Любой другой адрес
+    (локальный путь, http) Chromium при печати PDF пошёл бы читать с сервера —
+    вместо него подпись-заглушка.
+    """
+    if re.match(r"^data:image/(png|jpe?g|webp|gif);base64,[A-Za-z0-9+/=]+$", src or ""):
+        return f'<img src="{src}" alt="{html.escape(alt)}">'
+    return f'<span class="img-missing">[изображение: {html.escape(alt or "")}]</span>'
 
 
 def _inline_html(text: str, resolve=None) -> str:
     parts = []
     for t, f, link in inline(text):
         if "img" in f:
-            src = resolve(link) if resolve else link
-            parts.append(f'<img src="{html.escape(_safe_url(src))}" alt="{html.escape(t)}">')
+            parts.append(_img_html(resolve(link) if resolve else link, t))
             continue
         s = html.escape(t).replace("\n", "<br>")
         if "code" in f:
@@ -442,8 +468,7 @@ def blocks_html(blocks: list[dict], resolve=None) -> str:
             cls = "canvas-visual" + (f" ar-{b['aspect'].replace(':', '-')}" if b["visual"] else "") + \
                   (f" st-{b['style']}" if b.get("style") else "")
             cap = f"<figcaption>{_inline_html(b['alt'], resolve)}</figcaption>" if b["alt"] else ""
-            out.append(f'<figure class="{cls}"><img src="{html.escape(_safe_url(src))}" alt="{html.escape(b["alt"])}">'
-                       f"{cap}</figure>")
+            out.append(f'<figure class="{cls}">{_img_html(src, b["alt"])}{cap}</figure>')
         elif t == "hr":
             out.append("<hr>")
         elif t == "pb":
@@ -451,8 +476,16 @@ def blocks_html(blocks: list[dict], resolve=None) -> str:
     return "\n".join(out)
 
 
+def css_string(text: str, limit: int = 90) -> str:
+    """Текст для content: "…" в CSS: всё, кроме букв, цифр и безопасной пунктуации, — \\HEX."""
+    out = []
+    for ch in (text or "")[:limit]:
+        out.append(ch if (ch.isalnum() or ch in " .,:;!?()«»—–-_№%+=") else "\\%06X" % ord(ch))
+    return "".join(out)
+
+
 def print_css(title: str) -> str:
-    t = (title or "").replace("\\", "\\\\").replace('"', '\\"')[:90]
+    t = css_string(title)
     return f"""
 @page {{ size: A4; margin: 20mm 18mm 22mm 18mm;
   @top-center {{ content: "{t}"; font: 8.5pt "Inter", Arial, "DejaVu Sans", sans-serif; color: #8a909c; }}
@@ -485,6 +518,9 @@ def render_html(content: str, title: str, template: str, images: dict | None = N
     tpl = norm_template(template)
     return (f'<!doctype html>\n<html lang="ru"><head><meta charset="utf-8">'
             f'<meta name="viewport" content="width=device-width, initial-scale=1">'
+            # Ничего извне: ни файлов сервера, ни сети — только встроенные картинки и стили.
+            f'<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; img-src data:; '
+            f'style-src \'unsafe-inline\'; font-src data:">'
             f"<title>{html.escape(title or 'Документ')}</title><style>{css}{print_css(title)}</style></head>"
             f'<body><article class="doc-page tpl-{tpl}">\n{body}\n</article></body></html>\n')
 
@@ -522,6 +558,7 @@ def html_to_pdf(doc_html: str, timeout: int = 120) -> tuple[bytes | None, str]:
             out = os.path.join(tmp, "doc.pdf")
             pathlib.Path(src).write_text(doc_html, encoding="utf-8")
             args = [chrome, "--headless=new", "--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage",
+                    "--host-resolver-rules=MAP * ~NOTFOUND", "--disable-background-networking",
                     "--no-first-run", "--no-default-browser-check", "--hide-scrollbars", "--no-pdf-header-footer",
                     "--run-all-compositor-stages-before-draw", "--virtual-time-budget=8000",
                     f"--user-data-dir={os.path.join(tmp, 'profile')}", f"--print-to-pdf={out}",
@@ -544,10 +581,17 @@ def html_to_pdf(doc_html: str, timeout: int = 120) -> tuple[bytes | None, str]:
 
 # ================================ DOCX ================================
 
+_XML_BAD = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff]")
+
+
+def _xml(text: str) -> str:
+    return _XML_BAD.sub("", text or "")
+
+
 def _docx_runs(par, text: str, images: dict | None = None) -> None:
     from docx.shared import Pt, RGBColor
 
-    for t, f, link in inline(text):
+    for t, f, link in inline(_xml(text)):
         if "img" in f:
             continue
         run = par.add_run(t)
@@ -577,19 +621,19 @@ def render_docx(content: str, title: str, images: dict | None = None) -> bytes:
     doc.styles["Normal"].font.size = Pt(11)
     blocks = parse(content)
     if title and not (blocks and blocks[0]["t"] == "h" and blocks[0]["level"] == 1):
-        doc.add_heading(title, level=0)
+        doc.add_heading(_xml(title), level=0)
 
     def add_blocks(bl: list[dict], quote: bool = False) -> None:
         for b in bl:
             t = b["t"]
             if t == "h":
-                doc.add_heading(re.sub(r"[*_`]", "", b["text"]), level=0 if b["level"] == 1 else min(b["level"] - 1, 4))
+                doc.add_heading(_xml(re.sub(r"[*_`]", "", b["text"])), level=0 if b["level"] == 1 else min(b["level"] - 1, 4))
             elif t == "p":
                 par = doc.add_paragraph(style="Quote" if quote and "Quote" in doc.styles else None)
                 _docx_runs(par, b["text"])
             elif t == "code":
                 par = doc.add_paragraph()
-                run = par.add_run(b["text"])
+                run = par.add_run(_xml(b["text"]))
                 run.font.name = "Consolas"
                 run.font.size = Pt(9)
             elif t == "quote":
@@ -651,7 +695,7 @@ async def load_images(db, content: str, session_id: int | None) -> dict:
     out = {}
     for mid in media_ids(content):
         item = await db.get(models.MediaItem, mid)
-        if item is None or (session_id and item.session_id != session_id) or not item.path \
+        if item is None or not session_id or item.session_id != session_id or not item.path \
                 or not os.path.exists(item.path) or not (item.mime or "").startswith("image/"):
             continue
         raw = pathlib.Path(item.path).read_bytes()
@@ -666,19 +710,44 @@ def outline_text(content: str) -> str:
         or "(заголовков нет)"
 
 
-def context_note(canvas, seen: str | None) -> str:
+SEEN_LIMIT = 200000
+
+
+def text_hash(text: str) -> str:
+    import hashlib
+
+    return hashlib.sha256((text or "").encode("utf-8")).hexdigest()[:20]
+
+
+def mark_seen(meta: dict | None, content: str) -> dict:
+    """Запомнить текст, который модель видит (или сама написала): следующий ход покажет только чужие правки."""
+    m = dict(meta or {})
+    m["seen"] = content if len(content or "") <= SEEN_LIMIT else None
+    m["seen_hash"] = text_hash(content)
+    return m
+
+
+def context_note(canvas, meta_or_seen=None, tools: bool = True) -> str:
     """
     Что модель знает об открытом документе в этом ходе: id, тип, оглавление,
     правки пользователя с прошлого показа (diff) и сам текст (или его начало).
     """
     content = canvas.content or ""
     meta = canvas.meta if isinstance(getattr(canvas, "meta", None), dict) else {}
+    if isinstance(meta_or_seen, dict):
+        seen, seen_hash = meta_or_seen.get("seen"), meta_or_seen.get("seen_hash")
+    else:
+        seen, seen_hash = meta_or_seen, None
+    how = ("Меняй документ инструментами canvas_* (точечно, по разделам), а не переписывай его в чат; в чат — "
+           "коротко, что сделано." if tools else
+           "Инструменты документа в этом ходе выключены — если нужно изменить документ, предложи текст в чате.")
     parts = [f"[Canvas Studio] Рядом с чатом открыт документ #{canvas.id} «{canvas.title}» "
              f"(тип {getattr(canvas, 'doc_type', None) or 'markdown'}, шаблон {meta.get('template') or 'minimal'}, "
              f"версия {getattr(canvas, 'version', 1) or 1}, {len(content)} симв.). Пользователь видит его справа и "
-             "может править сам. Меняй документ инструментами canvas_* (точечно, по разделам), а не переписывай "
-             "его в чат; в чат — коротко, что сделано.",
+             "может править сам. " + how,
              "Оглавление:\n" + outline_text(content)]
+    if seen is None and seen_hash and seen_hash != text_hash(content):
+        parts.append("Пользователь изменил документ с прошлого хода (документ большой — diff не показан).")
     if seen is not None and seen != content:
         diff = "\n".join(difflib.unified_diff(seen.split("\n"), content.split("\n"), "было", "стало", n=1, lineterm=""))
         if diff:

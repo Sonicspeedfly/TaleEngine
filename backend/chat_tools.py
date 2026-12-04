@@ -197,7 +197,7 @@ class ToolContext:
             if entry is not None and not any(e is entry for e in self.images):
                 self.images.append(entry)
             mid = (res.get("result") or {}).get("media_id")
-            if mid and name != "media_inspect_segment" and mid not in self.media:
+            if mid and name != "media_inspect_segment" and not str(name).startswith("canvas_") and mid not in self.media:
                 self.media.append(mid)   # ролик из кэша после повтора хода — тоже в ответ
             return res
         try:

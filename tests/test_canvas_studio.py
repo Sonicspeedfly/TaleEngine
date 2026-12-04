@@ -105,11 +105,10 @@ def test_canvas_api_crud_export_and_badge(client):
     assert pdf.status_code == 200 and pdf.content.startswith(b"%PDF")
     msgs = client.get(f"/api/sessions/{sid}/messages").json()
     badge = msgs[-1]
-    assert badge["address"] == "file" and badge["canvas_id"] == c["id"] and badge["attachments"][0]["name"].endswith(".pdf")
+    assert badge["role"] == "file" and badge["canvas_id"] == c["id"] and badge["attachments"][0]["name"].endswith(".pdf")
     f = client.get(f"/api/media/v/{badge['attachments'][0]['media_id']}")
     assert f.status_code == 200 and f.content.startswith(b"%PDF")
-    hist = horae_memory.messages_to_history([SimpleNamespace(**{**m, "attachments": m["attachments"]}) for m in msgs
-                                             if m["role"] in ("user", "assistant")])
+    hist = horae_memory.messages_to_history([SimpleNamespace(**{**m, "attachments": m["attachments"]}) for m in msgs])
     assert not any("📥" in (h["content"] if isinstance(h["content"], str) else "") for h in hist)
 
 
@@ -309,3 +308,95 @@ async def test_voice_louder_raises_quiet_audio(tmp_path):
     loud = await voice.louder(q.read_bytes())
     assert mean(loud) > mean(q.read_bytes()) + 20
     assert await voice.louder(b"not audio") == b"not audio"
+
+
+# ================================ исправления по ревью ================================
+
+def test_title_cannot_break_out_of_style_and_local_files_are_not_embedded(tmp_path):
+    evil = "</style><iframe src=/etc/passwd width=600 height=400></iframe><style>"
+    html = d.render_html("# Док\n\n![секрет](/etc/hosts)\n\n![x](http://169.254.169.254/latest)\n\n"
+                         "[файл](/etc/passwd) [ок](https://example.com)", evil, "minimal")
+    style = html.split("<style>", 1)[1].split("</style>", 1)[0]
+    assert "<iframe" not in style and "</style" not in style.lower().replace("</style>", "", 0)
+    assert html.count("<iframe") == 0 and "Content-Security-Policy" in html
+    assert "/etc/hosts" not in html and "169.254" not in html and 'href="/etc/passwd"' not in html
+    assert 'href="https://example.com"' in html and "[изображение: секрет]" in html
+    if d.find_chrome():
+        pdf, how = d.html_to_pdf(html)
+        assert pdf and b"root:" not in pdf
+
+
+def test_find_section_never_hits_title_or_a_shorter_heading():
+    doc = "# Результаты исследования влияния света\n\n## Введение\n\nв\n\n## Результаты\n\nр\n"
+    out, info = d.patch_section(doc, "Результаты исследования", "Новый текст", "replace")
+    assert "## Введение" in out and "## Результаты\n\nр" in out and info.get("created")
+    gdd = "# Игра\n\n## Персонажи\n\nГерой, злодей\n"
+    out, info = d.patch_section(gdd, "Персонажи второго плана", "Торговец", "replace")
+    assert "Герой, злодей" in out and "## Персонажи второго плана\n\nТорговец" in out
+    assert d.find_section(gdd, "И") is None and d.find_section(gdd, "персонажи")["heading"] == "Персонажи"
+    assert d.find_section("# T\n\n## Персонажи второго плана\n\nx\n", "Персонажи")["heading"] == "Персонажи второго плана"
+
+
+def test_tilde_fences_hr_and_docx_control_chars():
+    doc = "# T\n\n## A\n\n~~~\n# не раздел\n~~~\n\nтекст\n---\nпосле\n"
+    assert [s["heading"] for s in d.outline(doc)] == ["T", "A"]
+    kinds = [b["t"] for b in d.parse(doc)]
+    assert kinds == ["h", "h", "code", "p", "hr", "p"]
+    assert d.render_docx("# Т\n\nплохой\x01символ\x0b", "Т")[:2] == b"PK"
+
+
+def test_conflicting_save_does_not_overwrite_newer_version(client):
+    ch = client.post("/api/characters", json={"name": "Р"}).json()
+    sid = client.post(f"/api/sessions?character_id={ch['id']}").json()["session_id"]
+    c = client.post("/api/canvas", json={"session_id": sid, "title": "Д", "kind": "document", "content": "# Д\n"}).json()
+    newer = client.patch(f"/api/canvas/{c['id']}", json={"content": "# Д\n\nправка модели\n"}).json()   # версия 2
+    stale = client.patch(f"/api/canvas/{c['id']}", json={"content": "# Д\n\nстарая вкладка\n", "base_version": 1})
+    assert stale.status_code == 409 and stale.json()["detail"]["version"] == newer["version"]
+    assert client.get(f"/api/canvas/{c['id']}").json()["content"] == "# Д\n\nправка модели\n"
+    ok = client.patch(f"/api/canvas/{c['id']}", json={"content": "# Д\n\nмоя\n", "base_version": newer["version"]})
+    assert ok.status_code == 200 and ok.json()["version"] == newer["version"] + 1
+
+
+@pytest.mark.asyncio
+async def test_models_own_edits_are_not_reported_as_user_edits(tc):
+    from backend import main, models
+    from backend.database import AsyncSessionLocal
+    from backend.schemas import GenerationParams
+
+    doc = (await _call(tc, "canvas_open_or_create", title="Заметки"))["document_id"]
+    async with AsyncSessionLocal() as db:
+        msgs = []
+        await main._canvas_for_turn(db, tc.session_id, GenerationParams(canvas_id=doc), "x", msgs)
+    await _call(tc, "canvas_update_section", document_id=doc, target_selector_or_heading="end", new_content="Модель дописала.")
+    async with AsyncSessionLocal() as db:
+        msgs = []
+        await main._canvas_for_turn(db, tc.session_id, GenerationParams(canvas_id=doc), "дальше", msgs)
+        assert "Модель дописала." in msgs[-1]["content"] and "Пользователь изменил" not in msgs[-1]["content"]
+        c = await db.get(models.Canvas, doc)
+        c.content += "\nЧеловек дописал.\n"
+        await db.commit()
+        msgs = []
+        await main._canvas_for_turn(db, tc.session_id, GenerationParams(canvas_id=doc, web_access=True), "ещё", msgs)
+        note = msgs[-1]["content"]
+        assert "Пользователь изменил" in note and "+Человек дописал." in note and "выключены" in note
+
+
+def test_doc_request_needs_ask_and_kind():
+    from backend import main
+
+    assert main._doc_request("напиши отчёт о походе") and main._doc_request("сохрани это в pdf")
+    assert not main._doc_request("документы на въезд, пожалуйста") and not main._doc_request("I have a word for you")
+
+
+def test_export_badge_is_not_last_reply(client):
+    """Плашка экспорта — роль file: ↻/продолжить/история её не видят."""
+    from sqlalchemy import select
+
+    ch = client.post("/api/characters", json={"name": "Б", "first_message": "Привет."}).json()
+    sid = client.post(f"/api/sessions?character_id={ch['id']}").json()["session_id"]
+    c = client.post("/api/canvas", json={"session_id": sid, "title": "Д", "kind": "document", "content": "# Д\n"}).json()
+    client.get(f"/api/canvas/{c['id']}/export/html?badge=true")
+    msgs = client.get(f"/api/sessions/{sid}/messages").json()
+    assert [m["role"] for m in msgs] == ["assistant", "file"]
+    last_assistant = next(m for m in reversed(msgs) if m["role"] == "assistant")
+    assert last_assistant["content"] == "Привет."

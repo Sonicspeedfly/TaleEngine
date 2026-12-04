@@ -387,7 +387,7 @@ def messages_to_history(msgs, att_map: dict | None = None, labels: dict | None =
 
     out: list[dict] = []
     for m in msgs:
-        if getattr(m, "address", None) == "file" and m.role == "assistant":
+        if m.role == "file":
             continue   # плашка «📥 документ выгружен» (Canvas Studio, 2.40.0) — для людей, не для модели
         all_atts = [a for a in (m.attachments or []) if isinstance(a, dict)]
         text = m.content or ""

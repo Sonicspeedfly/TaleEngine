@@ -634,6 +634,7 @@ def _make_persist_new(model_used: str):
                 # Документ, который модель открыла/правила в этом ответе (2.40.0), —
                 # плашкой под ответом: по клику открывается Canvas.
                 msg.canvas_id = tc.canvas_touched[-1]
+                msg.address = "doc"   # обычный ответ со ссылкой на документ: свайпы и ↻ остаются
             await db.commit()
             message_id = msg.id
         # Ход завершён — возможно, пора освежить авто-сводку (фоном, не ждём).
@@ -3345,9 +3346,19 @@ def _canvas_dict(c: models.Canvas) -> dict:
     }
 
 
-_DOC_WORDS = re.compile(
-    r"(документ|отч[её]т|доклад|стать[юяиеё]|реферат|курсов|диплом|gdd|дизайн-док|канвас|canvas"
-    r"|pdf|docx|word|ворд|whitepaper|презентаци|report|article|document)", re.I)
+# Инструменты документов «по слову»: просьба (глагол) + вид документа. Одно слово
+# «документ» в ролевой сцене («документы на въезд») их не включает — каждый их
+# ход стоит ~1.5 тыс. токенов описаний.
+_DOC_ASK = re.compile(r"(напиши|напишем|составь|сделай|создай|оформи|подготовь|набросай|сверстай|открой|продолжи"
+                      r"|допиши|перепиши|отредактируй|\bwrite\b|\bdraft\b|\bcreate\b|\bprepare\b)", re.I)
+_DOC_KIND = re.compile(r"(документ|отч[её]т|доклад|стать[юяиеё]|реферат|курсов|диплом|\bgdd\b|дизайн-док"
+                       r"|техзадани|\bтз\b|whitepaper|\breport\b|\barticle\b|\bdocument\b)", re.I)
+_DOC_DIRECT = re.compile(r"(канвас|\bcanvas\b|\bpdf\b|\bdocx\b|в\s+ворд|в\s+word)", re.I)
+
+
+def _doc_request(text: str) -> bool:
+    t = text or ""
+    return bool(_DOC_DIRECT.search(t) or (_DOC_ASK.search(t) and _DOC_KIND.search(t)))
 
 
 async def _canvas_for_turn(db, session_id: int, params, content: str, messages: list) -> tuple[bool, object]:
@@ -3362,13 +3373,12 @@ async def _canvas_for_turn(db, session_id: int, params, content: str, messages: 
         c = await db.get(models.Canvas, cid)
         if c is not None and c.session_id == session_id and c.kind == "document":
             canvas = c
+    on = mode == "on" or (mode == "auto" and (canvas is not None or _doc_request(content)))
+    tools = on and not getattr(params, "web_access", False)   # с поиском Google своих инструментов нет
     if canvas is not None and mode != "off":
-        meta = dict(canvas.meta or {})
-        messages.append({"role": "system", "content": canvas_docs.context_note(canvas, meta.get("seen"))})
-        meta["seen"] = (canvas.content or "")[:60000]
-        canvas.meta = meta
+        messages.append({"role": "system", "content": canvas_docs.context_note(canvas, canvas.meta, tools=tools)})
+        canvas.meta = canvas_docs.mark_seen(canvas.meta, canvas.content or "")
         await db.commit()
-    on = mode == "on" or (mode == "auto" and (canvas is not None or bool(_DOC_WORDS.search(content or ""))))
     return on, canvas
 
 
@@ -3470,6 +3480,15 @@ async def update_canvas(
     """Ручное редактирование канваса (заголовок/тип/язык/содержимое)."""
     canvas = await _canvas_or_403(db, canvas_id, user)
     old = canvas.content or ""
+    # Правка от вкладки, которая не видела свежую версию (модель успела поменять
+    # документ), не затирает её: 409 и текущая версия — вкладка спросит человека.
+    base = payload.get("base_version")
+    if (isinstance(base, int) and "content" in payload and payload["content"] is not None
+            and payload["content"] != old and base != (canvas.version or 1)):
+        raise HTTPException(409, {"code": "canvas_conflict", "version": canvas.version or 1,
+                                  "detail": "Документ изменился, пока вы правили"})
+    if payload.get("keep_previous") and payload.get("content") is not None and payload["content"] != old:
+        _push_history(canvas)   # «оставить мою» поверх правки модели: её версия — в откат ↩
     for field in ("title", "kind", "language", "content"):
         if field in payload and payload[field] is not None:
             setattr(canvas, field, payload[field])
@@ -3622,7 +3641,8 @@ def _export_disposition(title: str, ext: str) -> str:
 async def _post_export_badge(db, canvas, fmt: str, data: bytes, user) -> int | None:
     """
     Плашка «📥 файл» в ленте чата (2.40.0): сообщение с вложением из Vault.
-    Модель её не видит (horae_memory пропускает address="file"), ↻ её не трогает.
+    Своя роль «file»: «последний ответ» (↻, продолжить, Хроника) её не находит,
+    история модели, сводки, групповой чат и экспорт чата её пропускают.
     """
     if not canvas.session_id:
         return None
@@ -3635,7 +3655,7 @@ async def _post_export_badge(db, canvas, fmt: str, data: bytes, user) -> int | N
     db.add(models.MediaItem(id=mid, session_id=canvas.session_id, owner_id=drafts.owner_of(user), kind="export",
                             mime=mime, name=f"{name}.{fmt}", size=len(data), received=len(data), path=path,
                             status="stored", gcs_status="local"))
-    msg = models.Message(session_id=canvas.session_id, role="assistant", address="file", canvas_id=canvas.id,
+    msg = models.Message(session_id=canvas.session_id, role="file", canvas_id=canvas.id,
                          content=f"📥 Документ «{canvas.title}» — {fmt.upper()}",
                          attachments=[{"type": "document", "mime": mime, "name": f"{name}.{fmt}", "size": len(data),
                                        "media_id": mid}],
@@ -4416,6 +4436,7 @@ async def _start_retry(session_id, params, db) -> str:
             .order_by(models.Message.id)
         )
     ).scalars().all()
+    msgs = [m for m in msgs if m.role != "file"]   # плашки экспорта документа — не реплики
     last = msgs[-1] if msgs else None
     if not last or last.role != "user":
         return await _start_regenerate(session_id, params, db, kind="retry")

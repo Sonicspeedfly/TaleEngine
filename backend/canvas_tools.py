@@ -140,6 +140,8 @@ def save_change(canvas, new_content: str, history: bool = True) -> None:
         canvas.history = hist[-30:]
     canvas.content = new_content
     canvas.version = (canvas.version or 1) + 1
+    # Свою правку модель уже знает — в следующем ходу она не должна прийти «правкой пользователя».
+    canvas.meta = canvas_docs.mark_seen(canvas.meta, new_content)
 
 
 async def run(tc, name: str, args: dict) -> dict:

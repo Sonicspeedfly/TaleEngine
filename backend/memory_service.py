@@ -523,6 +523,8 @@ async def load_memory_messages(db, session, after_id: int, before_id: int | None
         q = q.limit(limit)
     out = []
     for m in (await db.execute(q)).scalars().all():
+        if m.role == "file":
+            continue   # плашка экспорта документа — не реплика
         if m.role == "user":
             speaker = user_name
         elif m.role == "assistant":

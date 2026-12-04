@@ -147,6 +147,10 @@ async def louder(mp3: bytes) -> bytes:
         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
     try:
         out, err = await asyncio.wait_for(proc.communicate(mp3), 120)
+    except asyncio.TimeoutError:
+        proc.kill()
+        log.info("Громкость озвучки: ffmpeg не уложился — отдаю исходный звук")
+        return mp3   # оплаченная озвучка не теряется
     except BaseException:
         if proc.returncode is None:
             proc.kill()
