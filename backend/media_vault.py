@@ -176,8 +176,10 @@ def vault_tag(meta: dict) -> str:
            f"duration={fmt_duration(meta.get('duration_ms'))} | size={size_mb:.1f}MB")
     if meta.get("uri"):
         tag += f" | gcs={meta['uri']}"
-    return tag + " — файл был показан тебе целиком в том сообщении, где его прислали; содержимое " \
-                 "помни по своему разбору. Не выдумывай того, чего не разобрал]"
+        return tag + " — файл был показан тебе целиком в том сообщении, где его прислали; содержимое " \
+                     "помни по своему разбору. Не выдумывай того, чего не разобрал]"
+    return tag + " — этот файл тебе НЕ передавался (копии в хранилище не было): ты его не видел и " \
+                 "не слышал. Не описывай его содержимое; если нужно — попроси прислать снова]"
 
 
 def is_vault(meta) -> bool:
@@ -272,23 +274,27 @@ async def _send_chunks(client, session_url: str, path: str, size: int, mime: str
                 raise VaultError(f"Google обрывает загрузку ({r.status_code if r is not None else 'сеть'}): "
                                  f"{(r.text[:200] if r is not None else '')}")
             await asyncio.sleep(min(30, 2 ** tries))
-            q = await client.put(session_url, headers={"Content-Range": f"bytes */{size}"})
+            try:
+                q = await client.put(session_url, headers={"Content-Range": f"bytes */{size}"})
+            except Exception:  # noqa: BLE001 — сеть ещё мигает: следующий круг
+                continue
             if q.status_code in (200, 201):
                 return
-            rng = q.headers.get("range", "") if q.status_code == 308 else ""
-            offset = int(rng.rsplit("-", 1)[1]) + 1 if rng else 0
+            if q.status_code == 308:
+                rng = q.headers.get("range", "")
+                offset = int(rng.rsplit("-", 1)[1]) + 1 if rng else 0
 
 
 def start_gcs_upload(media_id: str) -> None:
     t = _tasks.get(media_id)
-    if t and not t.done():
+    if t and not t.done() and t.get_loop() is asyncio.get_running_loop():
         return
     _tasks[media_id] = asyncio.get_running_loop().create_task(upload_to_gcs(media_id))
 
 
 async def wait_ready(media_id: str, timeout: float) -> None:
     t = _tasks.get(media_id)
-    if t and not t.done():
+    if t and not t.done() and t.get_loop() is asyncio.get_running_loop():
         try:
             await asyncio.wait_for(asyncio.shield(t), timeout)
         except asyncio.TimeoutError:
@@ -317,3 +323,165 @@ def meta_of(item) -> dict:
 
 def now() -> float:
     return time.time()
+
+
+# ================================ только основной аккаунт ================================
+
+def _secondary_model(model: str, connection: dict | None) -> bool:
+    name = (model or "").strip()
+    if name.startswith("litellm_proxy/"):
+        name = name[len("litellm_proxy/"):]
+    prefixes = [str(a.get("prefix") or "").strip() for a in (connection or {}).get("accounts") or []
+                if isinstance(a, dict)]
+    if re.match(r"^acc\d+/", name) or any(p and name.startswith(p) for p in prefixes):
+        return True
+    try:
+        assert_primary(name)
+    except VaultError:
+        return True
+    return False
+
+
+def _is_vault_ref(block) -> bool:
+    if not isinstance(block, dict) or block.get("type") != "image_url":
+        return False
+    url = str((block.get("image_url") or {}).get("url") or "")
+    return url.startswith("gs://") and "/te-vault/" in url
+
+
+NOTE_SECONDARY = ("[Файл Media Vault модели не передан: он лежит в хранилище ОСНОВНОГО аккаунта, а ответ идёт "
+                  "через другой. Скажи пользователю переключиться на «Основной» и не описывай файл по догадке.]")
+
+
+def guard_messages(messages, model: str, connection: dict | None):
+    """
+    Ссылки на файлы Vault (gs://…/te-vault/…) — только в модели основного
+    аккаунта. Для второго аккаунта (и запасной «acc2/…») ссылка заменяется
+    пометкой. Исходный список не меняется.
+    """
+    if not _secondary_model(model, connection):
+        return messages
+    out, changed = [], False
+    for m in messages or []:
+        c = m.get("content") if isinstance(m, dict) else None
+        if isinstance(c, list) and any(_is_vault_ref(b) for b in c):
+            m = {**m, "content": [{"type": "text", "text": NOTE_SECONDARY} if _is_vault_ref(b) else b for b in c]}
+            changed = True
+        out.append(m)
+    return out if changed else messages
+
+
+# ================================ после перезапуска и уборка ================================
+
+SWEEP_EVERY = 6 * 3600
+RECEIVING_TTL = 24 * 3600        # брошенная загрузка кусками
+UNUSED_TTL = 2 * 24 * 3600       # файл, который так и не ушёл с сообщением (или сообщение удалено)
+
+
+_bg: asyncio.Task | None = None
+
+
+def start_background() -> None:
+    """Фоновая задача Vault (возобновление копий и уборка) — до остановки сервера."""
+    global _bg
+    if _bg is None or _bg.done() or _bg.get_loop() is not asyncio.get_running_loop():
+        _bg = asyncio.get_running_loop().create_task(startup())
+
+
+async def stop_background() -> None:
+    global _bg
+    loop = asyncio.get_running_loop()
+    # Задачи другого цикла событий (сервер перезапускали в том же процессе) —
+    # их цикл уже закрыт: только забываем.
+    tasks = [t for t in [_bg, *_tasks.values()] if t and not t.done() and t.get_loop() is loop]
+    for t in tasks:
+        t.cancel()
+    if tasks:
+        await asyncio.gather(*tasks, return_exceptions=True)
+    _bg = None
+    _tasks.clear()
+
+
+async def startup() -> None:
+    """Возобновить копии в Google, прерванные перезапуском, затем периодическая уборка."""
+    from sqlalchemy import select
+
+    from backend import models
+    from backend.database import AsyncSessionLocal
+
+    try:
+        async with AsyncSessionLocal() as db:
+            ids = (await db.execute(select(models.MediaItem.id).where(
+                models.MediaItem.status == "stored",
+                models.MediaItem.gcs_status.in_(["", "uploading"])))).scalars().all()
+            for item in (await db.execute(select(models.MediaItem).where(
+                    models.MediaItem.id.in_(ids)))).scalars().all():
+                item.gcs_status = ""
+            await db.commit()
+        for mid in ids:
+            start_gcs_upload(mid)
+    except Exception:  # noqa: BLE001
+        log.exception("Vault: не удалось возобновить копии в Google")
+    while True:
+        try:
+            await sweep()
+        except Exception:  # noqa: BLE001
+            log.exception("Vault: уборка не удалась")
+        await asyncio.sleep(SWEEP_EVERY)
+
+
+async def sweep(now_ts: float | None = None) -> int:
+    """Удалить брошенные загрузки и файлы, на которые не ссылается ни одно сообщение."""
+    from datetime import datetime
+
+    from sqlalchemy import String, cast, select
+
+    from backend import models
+    from backend.database import AsyncSessionLocal
+
+    now_dt = datetime.utcfromtimestamp(now_ts) if now_ts else datetime.utcnow()
+    removed = 0
+    async with AsyncSessionLocal() as db:
+        items = (await db.execute(select(models.MediaItem))).scalars().all()
+        for item in items:
+            age = (now_dt - item.created_at).total_seconds() if item.created_at else 0
+            stale = (item.status == "receiving" and age > RECEIVING_TTL)
+            if not stale and item.status == "stored" and age > UNUSED_TTL:
+                used = (await db.execute(select(models.Message.id).where(
+                    cast(models.Message.attachments, String).like(f"%{item.id}%")).limit(1))).first()
+                stale = used is None
+            if not stale or (_tasks.get(item.id) and not _tasks[item.id].done()):
+                continue
+            if item.gcs_uri:
+                await _delete_gcs(item.gcs_uri)
+            for path in (item.path, part_path(item.id)):
+                try:
+                    if path and os.path.exists(path):
+                        os.remove(path)
+                except OSError:
+                    pass
+            await db.delete(item)
+            removed += 1
+        await db.commit()
+    if removed:
+        log.info("Vault: убрано файлов: %s", removed)
+    return removed
+
+
+async def _delete_gcs(uri: str) -> None:
+    import httpx
+
+    m = re.match(r"^gs://([^/]+)/(.+)$", uri or "")
+    if not m:
+        return
+    try:
+        assert_primary(m.group(1))
+        token, quota = await _gcs_token()
+        headers = {"Authorization": f"Bearer {token}"}
+        if quota:
+            headers["x-goog-user-project"] = quota
+        async with httpx.AsyncClient(timeout=60) as client:
+            await client.delete(f"https://storage.googleapis.com/storage/v1/b/{quote(m.group(1))}/o/"
+                                f"{quote(m.group(2), safe='')}", headers=headers)
+    except Exception:  # noqa: BLE001 — не удалилось сейчас — останется в бакете
+        log.info("Vault: копию %s удалить не удалось", uri)

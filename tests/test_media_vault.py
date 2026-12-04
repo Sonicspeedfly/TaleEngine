@@ -228,3 +228,87 @@ async def test_gcs_resumable_upload_to_primary_bucket(client, vault, monkeypatch
     post = calls[0]
     assert "/b/main-bucket/o" in post[1] and post[2]["x-goog-user-project"] == "main-proj"
     assert [c[1] for c in calls[1:]] == ["bytes 0-9999/25600", "bytes 10000-19999/25600", "bytes 20000-25599/25600"]
+
+
+def test_client_cannot_set_server_fields():
+    from backend.schemas import AttachmentIn
+
+    a = AttachmentIn(type="video", media_id="0123456789abcdef", ref_uri="gs://x/te-vault/y",
+                     vault_meta={"media_id": "0123456789abcdef", "uri": "gs://x/te-vault/y"})
+    assert a.ref_uri is None and a.vault_meta is None
+
+
+def test_guard_messages_blocks_secondary_account():
+    ref = {"type": "image_url", "image_url": {"url": "gs://main/te-vault/abc.mp4", "format": "video/mp4"}}
+    other = {"type": "image_url", "image_url": {"url": "gs://main/te-123.png", "format": "image/png"}}
+    msgs = [{"role": "user", "content": [{"type": "text", "text": "см"}, ref, other]}]
+    conn = {"accounts": [{"name": "Основной", "prefix": ""}, {"name": "Сестра", "prefix": "sis/"}]}
+    assert media_vault.guard_messages(msgs, "litellm_proxy/gemini-3.8-flash", conn) is msgs
+    for model in ("litellm_proxy/acc2/gemini-4-carbon", "litellm_proxy/sis/gemini-4-carbon", "acc3/x"):
+        out = media_vault.guard_messages(msgs, model, conn)
+        assert out[0]["content"][1]["text"] == media_vault.NOTE_SECONDARY and out[0]["content"][2] is other
+    assert msgs[0]["content"][1] is ref   # исходник не тронут
+
+
+@pytest.mark.asyncio
+async def test_regenerate_through_secondary_account_sends_note(client, vault):
+    sid = _chat(client)
+    mid = _upload(client, sid)
+    await _set_gcs(mid, uri="gs://main-bucket/te-vault/x.mp4")
+    saved = client.get("/api/settings/connection").json()
+    try:
+        with patch("backend.llm_gateway.litellm.acompletion", new=_fake_acompletion):
+            r = client.post(f"/api/sessions/{sid}/send", json={
+                "content": "смотри", "attachments": [{"type": "video", "name": "бой.mp4", "media_id": mid}]})
+            _wait_done(client, r.json()["job_id"])
+            client.put("/api/settings/connection", json={**saved, "accounts": [
+                {"name": "Основной", "prefix": ""}, {"name": "Сестра", "prefix": "acc2/"}], "active_account": 1})
+            with client.websocket_connect(f"/ws/chat/{sid}") as ws:
+                ws.send_json({"type": "regenerate"})
+                for _ in range(50):
+                    if ws.receive_json()["type"] in ("done", "error"):
+                        break
+            sent = json.dumps(_fake_acompletion.captured["messages"], ensure_ascii=False)
+        assert "te-vault" not in sent and "Основной" in sent
+    finally:
+        client.put("/api/settings/connection", json=saved)
+
+
+def test_chunk_over_limit_rejected_before_reading(client, vault):
+    sid = _chat(client)
+    r = client.post("/api/media/upload/init", json={"session_id": sid, "name": "a.mp4", "mime": "video/mp4",
+                                                     "size": 100})
+    mid = r.json()["media_id"]
+    assert client.put(f"/api/media/upload/{mid}?offset=0", content=b"x" * 101).status_code == 413
+    assert client.get(f"/api/media/upload/{mid}").json()["received"] == 0
+
+
+def test_tag_without_uri_says_not_seen():
+    tag = media_vault.vault_tag({"type": "audio", "name": "z.mp3", "media_id": "0123456789abcdef", "size": 1})
+    assert "НЕ передавался" in tag and "показан тебе целиком" not in tag
+
+
+@pytest.mark.asyncio
+async def test_sweep_removes_abandoned_and_unused(client, vault):
+    import os
+    import time
+
+    from backend import models
+    from backend.database import AsyncSessionLocal
+
+    sid = _chat(client)
+    used = _upload(client, sid)
+    unused = _upload(client, sid)
+    r = client.post("/api/media/upload/init", json={"session_id": sid, "name": "c.mp4", "mime": "video/mp4", "size": 50})
+    abandoned = r.json()["media_id"]
+    with patch("backend.llm_gateway.litellm.acompletion", new=_fake_acompletion):
+        r = client.post(f"/api/sessions/{sid}/send", json={
+            "content": "x", "attachments": [{"type": "video", "name": "a", "media_id": used}]})
+        _wait_done(client, r.json()["job_id"])
+    async with AsyncSessionLocal() as db:
+        paths = {m: (await db.get(models.MediaItem, m)).path for m in (used, unused, abandoned)}
+    assert await media_vault.sweep(time.time() + 3 * 24 * 3600) >= 2
+    async with AsyncSessionLocal() as db:
+        assert await db.get(models.MediaItem, used) is not None
+        assert await db.get(models.MediaItem, unused) is None and await db.get(models.MediaItem, abandoned) is None
+    assert os.path.exists(paths[used]) and not os.path.exists(paths[unused]) and not os.path.exists(paths[abandoned])

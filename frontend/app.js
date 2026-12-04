@@ -4673,7 +4673,8 @@ createApp({
       }
       // Файл ещё грузится в черновик — ждём (на плашке видно сколько осталось):
       // догрузится и уйдёт ссылкой, а не второй загрузкой с телефона.
-      if (!canvasPath && this.pendingAttachments.some((a) => a.uploading || a.vaultStage === "gcs")) {
+      if (this.pendingAttachments.some((a) => (!canvasPath && a.uploading)
+          || (a.vault && (a.uploading || a.vaultStage === "gcs")))) {
         this.waitingFiles = true;
         await this._awaitDraftUploads();
         this.waitingFiles = false;
@@ -4759,7 +4760,8 @@ createApp({
         const metas = [];
         let fi = 0;
         for (const a of pend) {
-          if (byRef(a)) metas.push({ type: a.type, mime: a.mime, name: a.name, draft_fid: a.draftFid });
+          if (a.media_id) metas.push({ type: a.type, mime: a.mime, name: a.name, media_id: a.media_id });
+          else if (byRef(a)) metas.push({ type: a.type, mime: a.mime, name: a.name, draft_fid: a.draftFid });
           else if (a.data) metas.push({ type: a.type, data: a.data, mime: a.mime, name: a.name });
           else metas.push({ type: a.type, mime: a.mime, name: a.name, file_index: fi++ });
         }
@@ -5768,7 +5770,7 @@ createApp({
         const mid = init.media_id, step = init.chunk_size || 8 * 1048576;
         let off = 0, fails = 0;
         while (off < file.size) {
-          if (!this.pendingAttachments.includes(att)) return;   // убрали из поля — бросаем
+          if (att._gone) { att.uploading = false; att.vaultStage = ""; return; }   // убрали из поля — бросаем
           try {
             const base = off;
             const r = await this._vaultPut(mid, off, file.slice(off, off + step), (n) => { att.upLoaded = base + n; });
@@ -5794,7 +5796,13 @@ createApp({
     // Копия в хранилище Google: «Отправить» ждёт её — модель получит файл ссылкой.
     async _vaultWaitGcs(att) {
       const until = Date.now() + 60 * 60 * 1000;
-      while (Date.now() < until && this.pendingAttachments.includes(att)) {
+      while (!att._gone) {
+        if (Date.now() > until) {
+          // Час без готовой копии — дальше не ждём: «Отправить» не должна висеть.
+          att.vaultStage = "failed";
+          this.showToast("Копия «" + att.name + "» в хранилище Google так и не готова — модель файл не увидит.");
+          return;
+        }
         let st = null;
         try { st = await this.api("/media/v/" + att.media_id + "/info"); } catch (e) {}
         if (st) {
@@ -6014,8 +6022,9 @@ createApp({
     // Чистый payload для бэкенда: только поля AttachmentIn (без служебных id/size/loading).
     // Файловые (без data) вложения сюда не попадают — их шлёт multipart-путь send().
     _cleanAtts(list) {
-      return list.filter((a) => a.data)
-        .map((a) => ({ type: a.type, data: a.data, mime: a.mime, name: a.name }));
+      return list.filter((a) => a.data || a.media_id)
+        .map((a) => (a.media_id ? { type: a.type, mime: a.mime, name: a.name, media_id: a.media_id }
+          : { type: a.type, data: a.data, mime: a.mime, name: a.name }));
     },
     onAttach(e) {
       this.addFiles(e.target.files);   // несколько файлов сразу

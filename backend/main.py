@@ -204,6 +204,9 @@ async def lifespan(app: FastAPI):
         except Exception:  # noqa: BLE001 — без ссылок всё работает как раньше
             logger.exception("Не удалось загрузить состояние хранилища файлов")
     media_refs.uploader.start()
+    # Media Vault: копии в Google, прерванные перезапуском, — заново; брошенные
+    # загрузки и файлы удалённых сообщений — с диска и из бакета (2.32.0).
+    media_vault.start_background()
     # Сжатые копии аватарок и фонов, которых ещё нет (база из прошлых версий) —
     # фоном, по одной: до их готовности списки отдают исходники, как раньше.
     _spawn_bg(images.backfill())
@@ -226,6 +229,7 @@ async def lifespan(app: FastAPI):
         await asyncio.gather(*(generation_manager.wait_done(j, 8) for j in running),
                              return_exceptions=True)
     await media_refs.uploader.stop()
+    await media_vault.stop_background()
     await telegram_runtime.stop()
     # Даём фоновым задачам дозавершиться (обычно это быстрые чтения БД);
     # зависших — отменяем. Резкая отмена посреди SQL-запроса опасна, поэтому
@@ -2767,11 +2771,24 @@ async def vault_upload_chunk(media_id: str, offset: int, request: Request, user=
         raise HTTPException(409, detail={"detail": "Загрузка уже завершена", "received": item.received})
     if offset != item.received:
         raise HTTPException(409, detail={"detail": "Не тот кусок", "received": item.received})
-    body = await request.body()
+    # Кусок не больше CHUNK_MB и не за объявленный размер — проверяем ДО чтения
+    # (Content-Length) и по ходу чтения: целиком в память ничего лишнего.
+    limit = min(media_vault.CHUNK_MB * 1024 * 1024, item.size - item.received)
+    try:
+        declared = int(request.headers.get("content-length") or 0)
+    except ValueError:
+        declared = 0
+    if declared > limit:
+        raise HTTPException(413, "Кусок больше допустимого или выходит за размер файла")
+    parts, got = [], 0
+    async for piece in request.stream():
+        got += len(piece)
+        if got > limit:
+            raise HTTPException(413, "Кусок больше допустимого или выходит за размер файла")
+        parts.append(piece)
+    body = b"".join(parts)
     if not body:
         return media_vault.serialize(item)
-    if item.received + len(body) > item.size:
-        raise HTTPException(413, "Кусок выходит за объявленный размер файла")
 
     def _write():
         with open(item.path, "r+b") as fh:
@@ -3555,7 +3572,7 @@ async def canvas_generate(
         raise HTTPException(403, "Нет доступа к этому чату")
     prompt = (payload.get("prompt") or "").strip()
     raw_atts = payload.get("attachments") or []
-    attachments = [AttachmentIn(**a) for a in raw_atts]
+    attachments = await _resolve_vault(session_id, user, [AttachmentIn(**a) for a in raw_atts])
     if not prompt and not attachments:
         raise HTTPException(400, "Пустой запрос")
 

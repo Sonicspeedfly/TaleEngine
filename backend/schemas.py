@@ -6,7 +6,7 @@ Pydantic-схемы (DTO) для валидации входящих/исход�
 """
 from typing import Any, Literal, Optional
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 class GenerationParams(BaseModel):
@@ -100,6 +100,16 @@ class AttachmentIn(BaseModel):
     # затирается в _resolve_draft_refs.
     ref_uri: Optional[str] = None
     vault_meta: Optional[dict] = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _no_server_fields(cls, data):
+        # ref_uri и vault_meta ставит ТОЛЬКО сервер (после проверки media_id):
+        # из присланного клиентом они выкидываются в любом пути — канвас, арт,
+        # будущие эндпоинты, даже если там забыли _resolve_vault.
+        if isinstance(data, dict) and ("ref_uri" in data or "vault_meta" in data):
+            data = {k: v for k, v in data.items() if k not in ("ref_uri", "vault_meta")}
+        return data
 
 
 class CharacterBase(BaseModel):
