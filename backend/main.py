@@ -4107,8 +4107,10 @@ async def _start_user_turn(session_id, content, attachments, params, db, reply_t
     job_id = uuid.uuid4().hex
     # Инструменты чата (2.34.0): картинка по ходу ответа. Контекст привязан к
     # задаче хода (она копирует его при создании) и снимается сразу после.
+    vault_ids = set((await db.execute(select(models.MediaItem.id).where(
+        models.MediaItem.session_id == session_id, models.MediaItem.status == "stored"))).scalars().all())
     tool_tok = chat_tools.bind(chat_tools.ToolContext(
-        session_id=session_id, connection=connection,
+        session_id=session_id, connection=connection, vault_ids=vault_ids,
         current_images=[_attachment_data_uri(a, a.mime or "image/png") for a in attachments or []
                         if a.type == "image" and not a.media_id and a.data]))
     try:

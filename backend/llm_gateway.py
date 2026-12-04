@@ -1092,8 +1092,10 @@ async def _stream_once(
     from backend import chat_tools
 
     tc = chat_tools.current() if kind == "chat" else None
-    if tc is not None and params is not None and (params.web_access or not params.image_tool):
-        tc = None   # поиск Google и свои инструменты вместе Gemini принимает не везде
+    if tc is not None and params is not None:
+        tc.image_tool = bool(params.image_tool)
+        if params.web_access or not tc.specs():
+            tc = None   # поиск Google и свои инструменты вместе Gemini принимает не везде
     # Хвост хода сворачиваем ОДИН раз: раунды с инструментами дописываются
     # после него, и начало запроса (кэш провайдера) у всех раундов одинаковое.
     msgs = cache_friendly_messages(messages)
