@@ -400,7 +400,11 @@ def messages_to_history(msgs, att_map: dict | None = None, labels: dict | None =
             if all_atts:
                 from backend.chat_tools import history_id
 
-                note = " ".join(f"[{_att_label(a)}{history_id(m.id, i, a.get('type'))}]"
+                from backend import media_vault
+
+                # Файлы студии в ответе (ролики, монтаж — 2.36.0) — тегом Vault с id.
+                note = " ".join(media_vault.vault_tag(a) if media_vault.is_vault(a)
+                                else f"[{_att_label(a)}{history_id(m.id, i, a.get('type'))}]"
                                 for i, a in enumerate(all_atts))
                 content = f"{text} {note}".strip() if text else note
             else:

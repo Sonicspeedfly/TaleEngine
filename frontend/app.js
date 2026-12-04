@@ -209,6 +209,8 @@ createApp({
         send_avatars: false,
         web_access: false,
         image_tool: true,       // 2.34.0: модель сама рисует/правит картинки по ходу чата
+        studio: false,          // 2.36.0: Veo Studio — ролики Veo, музыка Lyria, монтаж ffmpeg
+        studio_veo_seconds: 24, // бюджет секунд Veo на один ответ
         assistant_mode: false,  // весь чат без отыгрыша (разовый аналог — ((…)) или /ooc)
         reasoning_effort: "",   // "" авто | disable | low | medium | high
         file_reasoning: true,   // авто-включать рассуждения при файлах
@@ -9330,6 +9332,11 @@ createApp({
                   :aria-label="recording ? 'Остановить запись' : (recSystem && canRecSystem() ? 'Записать голос и звук компьютера' : 'Записать голос')">{{ recording ? (recWithSystem ? '⏺ стоп · 🔊' : '⏺ стоп') : '🎤' }}</button>
           <!-- 2.31.0: писать вместе с микрофоном звук компьютера (собеседник в
                Discord, видео). Переключатель запоминается в этом браузере. -->
+          <!-- Veo Studio (2.36.0): модель-режиссёр — снимает Veo, пишет музыку, монтирует. -->
+          <button class="btn-icon studio-btn" :class="params.studio ? 'on' : ''" @click="params.studio = !params.studio"
+                  :aria-pressed="params.studio ? 'true' : 'false'"
+                  :title="params.studio ? 'Veo Studio включён: модель снимает ролики Veo (до ' + (params.studio_veo_seconds || 0) + ' с за ответ), пишет музыку Lyria и монтирует. Нажмите, чтобы выключить' : 'Veo Studio: ролики Veo, музыка, разметка речи и монтаж ffmpeg прямо в чате'"
+                  aria-label="Veo Studio: ролики, музыка и монтаж">🎬<span v-if="params.studio" class="studio-on">Studio</span></button>
           <button v-if="canRecSystem() && !recording" class="btn-icon rec-sys" :class="recSystem ? 'on' : ''"
                   @click="toggleRecSystem" :aria-pressed="recSystem ? 'true' : 'false'"
                   :title="recSystem ? 'Звук компьютера в записи: включён (нажмите, чтобы выключить)' : 'Добавлять в запись звук компьютера (Discord, видео) — выключено'"
@@ -9801,6 +9808,10 @@ createApp({
           <label class="check"><input type="checkbox" v-model="params.send_avatars" /> Показывать нейросети аватары (внешность персонажа и ролевика)</label>
           <label class="check"><input type="checkbox" v-model="params.web_access" /> 🌐 Доступ в интернет (веб-поиск на каждый запрос)</label>
           <label class="check"><input type="checkbox" v-model="params.image_tool" /> 🎨 Картинки по ходу разговора (модель сама рисует и правит)</label>
+          <label class="check"><input type="checkbox" v-model="params.studio" /> 🎬 Veo Studio (ролики Veo, музыка Lyria, монтаж ffmpeg)</label>
+          <label v-if="params.studio">Бюджет Veo на один ответ, секунд <span class="range-val">{{ params.studio_veo_seconds }}</span>
+            <input type="number" min="0" max="600" step="4" v-model.number="params.studio_veo_seconds" /></label>
+          <p v-if="params.studio" class="muted" style="margin:2px 0 10px">В режиме студии модель видит все файлы Media Vault чата (записи OBS, диктофон, ролики), снимает планы Veo 3.1 (текст или картинка → видео), пишет музыку Lyria, размечает речь и паузы до миллисекунды и монтирует ffmpeg: точные отрезки, дорожки звука, приглушение музыки под голос, фильтр «CRT». Мастер 1080p — в ответе (скачать), копия 480p — модели на проверку. Всё — только основным аккаунтом. Veo дорогой: модель согласует план, а больше бюджета за ответ не снимет.</p>
           <p class="muted" style="margin:2px 0 10px">Попросите «нарисуй…», «поправь картинку: убери шипы», «тот же персонаж, но ночью» — модель сама составит промпт из разговора, нарисует моделью картинок основного аккаунта (соотношение сторон и размер — какие попросите), увидит результат и прокомментирует. Картинка остаётся в ответе. Генерация платная; с веб-поиском одновременно не работает.</p>
           <label class="check"><input type="checkbox" v-model="params.assistant_mode" /> 🎓 Режим ассистента — без отыгрыша</label>
           <p class="muted" style="margin:2px 0 10px">Персонаж перестаёт «оставаться в образе» и просто выполняет задачу: написать пост, разобрать код, перевести текст. Нужно потому, что в обычном режиме прямо перед вашей репликой стоит напоминание держать роль — и прикладная просьба ему проигрывает, тем сильнее, чем длиннее чат. Для одного сообщения включать тумблер не нужно: напишите <code>((текст))</code> или <code>/ooc текст</code>.</p>

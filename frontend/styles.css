@@ -2540,3 +2540,6 @@ input[type="range"] { width: 100%; margin: 2px 0; box-sizing: border-box; }
 .tele-hud { display: inline-flex; gap: 4px; align-items: center; font-size: var(--fs-100); color: var(--text-secondary);
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
 .tele-hud.warn { color: var(--danger, #e05656); }
+
+/* Veo Studio (2.36.0) */
+.studio-btn .studio-on { font-size: var(--fs-100); margin-left: 3px; font-weight: 600; }

@@ -622,6 +622,11 @@ def _make_persist_new(model_used: str):
                 msg.attachments = await store_attachments(db, msg.id, [
                     AttachmentIn(type="image", data=im["data"], mime=im["mime"], name=im["name"])
                     for im in tc.images if str(im.get("data") or "").startswith("data:")])
+            if tc is not None and tc.media:
+                # Ролики, музыка и монтаж студии (2.36.0) — файлы Vault в ответе (плеер, скачать).
+                vault_metas = [media_vault.meta_of(it) for mid in dict.fromkeys(tc.media)
+                               if (it := await db.get(models.MediaItem, mid)) is not None]
+                msg.attachments = list(msg.attachments or []) + vault_metas
             await db.commit()
             message_id = msg.id
         # Ход завершён — возможно, пора освежить авто-сводку (фоном, не ждём).

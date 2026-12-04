@@ -82,6 +82,11 @@ class GenerationParams(BaseModel):
     # 2.34.0: модель может сама нарисовать или поправить картинку по ходу
     # разговора (инструмент chat_generate_or_edit_image, основной аккаунт).
     image_tool: bool = True
+    # 2.36.0: Veo Studio — модель снимает ролики Veo, пишет музыку Lyria,
+    # размечает речь и монтирует ffmpeg (только основной аккаунт).
+    studio: bool = False
+    # Сколько секунд Veo можно снять за один ответ (дорого).
+    studio_veo_seconds: int = Field(default=24, ge=0, le=600)
 
 
 class AttachmentIn(BaseModel):
