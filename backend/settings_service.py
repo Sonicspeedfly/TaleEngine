@@ -45,6 +45,12 @@ def default_connection() -> dict:
         # Хроника, картинки, эмбеддинги, файлы. Первый — основной, без префикса.
         "accounts": [{"name": "Основной", "prefix": ""}],
         "active_account": 0,
+        # Маршрутизация задач (2.41.0): какая модель (и аккаунт — префиксом в
+        # имени) делает каждую работу. Пусто — по умолчанию роли, «@chat» —
+        # текущая модель чата. См. llm_gateway.ROLE_DEFAULTS.
+        "routing": {},
+        # Chrome/Chromium для печати PDF (пусто — найти самому).
+        "pdf_chrome": "",
     }
 
 
@@ -70,6 +76,21 @@ def clean_accounts(raw) -> list[dict]:
     return out[:8]
 
 
+ROUTING_ROLES = ("studio_model", "veo_model", "image_model", "music_model", "voice_director_model", "draft_model")
+
+
+def clean_routing(raw) -> dict:
+    """Роли маршрутизации: имя модели без пробелов (до 120 знаков) или «@chat»; лишнее — прочь."""
+    out = {}
+    for k in ROUTING_ROLES:
+        v = "".join(str((raw or {}).get(k) or "").split())[:120] if isinstance(raw, dict) else ""
+        if v == "@chat" and k in ("veo_model", "image_model", "music_model"):
+            continue   # «модель чата» Veo, картинками и музыкой не бывает — значит, по умолчанию
+        if v:
+            out[k] = v
+    return out
+
+
 async def get_connection(db) -> dict:
     """Возвращает действующие настройки подключения: сохранённые в БД поверх дефолтов."""
     row = await db.get(AppSetting, CONNECTION_KEY)
@@ -88,16 +109,21 @@ async def set_connection(db, data: dict) -> dict:
         "use_proxy", "base_url", "api_key", "default_model", "image_model",
         "image_via_chat", "fallback_model", "auto_fallback",
         "summary_model", "embedding_model", "model_wait", "accounts", "active_account",
+        "routing", "pdf_chrome",
     }
     clean = {}
     for k, v in data.items():
         if k not in allowed:
             continue
-        if k in ("accounts", "active_account") and v is None:
+        if k in ("accounts", "active_account", "routing", "pdf_chrome") and v is None:
             continue    # не прислали — оставляем сохранённое
         clean[k] = v.strip() if isinstance(v, str) else v
     if "accounts" in clean:
         clean["accounts"] = clean_accounts(clean["accounts"])
+    if "routing" in clean:
+        clean["routing"] = clean_routing(clean["routing"])
+    if "pdf_chrome" in clean and clean["pdf_chrome"] is None:
+        clean.pop("pdf_chrome")
     if "accounts" in clean and "active_account" not in clean and "active_prefix" not in data:
         # Список сменился, а активный не прислали — держимся прежнего по префиксу.
         old = (row.value or {}) if row else {}

@@ -65,10 +65,10 @@ def promote(cfg: dict, prefix: str) -> tuple[dict, list[str]]:
 
 
 def main(argv: list[str]) -> int:
-    if len(argv) < 2:
+    if len(argv) < 3:   # префикс аккаунта — обязательно: имён аккаунтов в коде нет
         print(__doc__)
         return 2
-    path, prefix = argv[1], (argv[2] if len(argv) > 2 else "acc2/")
+    path, prefix = argv[1], argv[2]
     try:
         import yaml
     except ImportError:

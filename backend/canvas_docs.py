@@ -527,11 +527,11 @@ def render_html(content: str, title: str, template: str, images: dict | None = N
 
 # ================================ PDF ================================
 
-def find_chrome() -> str | None:
-    """Chromium/Chrome для печати PDF: CANVAS_CHROME, системный, Playwright."""
-    env = os.environ.get("CANVAS_CHROME", "").strip()
-    if env and os.path.exists(env):
-        return env
+def find_chrome(preferred: str = "") -> str | None:
+    """Chromium/Chrome для печати PDF: путь из «Подключения», системный, Playwright."""
+    preferred = (preferred or "").strip()
+    if preferred and os.path.exists(preferred):
+        return preferred
     for name in ("chromium", "chromium-browser", "google-chrome", "google-chrome-stable", "chrome"):
         p = shutil.which(name)
         if p:
@@ -546,9 +546,9 @@ def find_chrome() -> str | None:
     return None
 
 
-def html_to_pdf(doc_html: str, timeout: int = 120) -> tuple[bytes | None, str]:
+def html_to_pdf(doc_html: str, timeout: int = 120, chrome_path: str = "") -> tuple[bytes | None, str]:
     """HTML → PDF: Chromium (лучшее), WeasyPrint. (None, причина) — путей нет."""
-    chrome = find_chrome()
+    chrome = find_chrome(chrome_path)
     if chrome:
         # Короткий путь: Chromium держит unix-сокеты в TMPDIR, а у них предел ~108
         # символов — с длинным TMPDIR он падает, не напечатав ничего.

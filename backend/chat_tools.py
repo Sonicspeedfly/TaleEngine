@@ -9,7 +9,7 @@
 сама решает, когда нарисовать, пишет подробный промпт из контекста, может
 взять референсы — фото из чата, прошлую картинку (для правки «убери шипы»,
 «тот же персонаж»). Картинка:
-  * генерируется моделью картинок ОСНОВНОГО аккаунта (никогда «acc2/…»);
+  * генерируется моделью картинок из «Маршрутизации задач» (аккаунт — префиксом);
   * сразу возвращается модели — она видит результат и комментирует его в
     том же ответе;
   * сохраняется вложением ответа ассистента (галерея, скачивание), и в
@@ -125,6 +125,7 @@ class ToolContext:
     canvas_touched: list = field(default_factory=list)   # документы, изменённые в этом ответе
     canvas_visuals: int = 0                              # иллюстраций нарисовано за ответ
     owner_id: int = 0
+    chat_model: str = ""                                 # модель хода — для ролей «@chat»
     calls: list = field(default_factory=list)            # вызовы последнего раунда
     images: list = field(default_factory=list)           # нарисованное в этом ответе
     cache: dict = field(default_factory=dict)            # повтор хода не платит дважды
@@ -344,20 +345,23 @@ class ToolContext:
 
 def pick_model(requested, connection: dict | None) -> str:
     """
-    Модель картинок: названная моделью (если это модель картинок основного
-    аккаунта) или из настроек. Любой префикс аккаунта («acc2/», «work/»…) —
-    отказ: картинки рисует только основной аккаунт.
+    Модель картинок (2.41.0): названная моделью чата (если это модель картинок)
+    или выбранная в «Подключении» → «Маршрутизация задач» (иначе — модель артов
+    подключения, иначе по умолчанию). Аккаунт — по префиксу в имени.
     """
-    from backend.media_vault import VaultError, _secondary_model, assert_primary
+    from backend import llm_gateway
 
+    from backend.studio import split_prefix
+
+    conf = (llm_gateway.role_value(connection, "image_model") or str((connection or {}).get("image_model") or "")
+            or DEFAULT_IMAGE_MODEL).strip()
     req = str(requested or "").strip()
-    if req and ("image" in req or "banana" in req or "imagen" in req) and not _secondary_model(req, connection):
-        return assert_primary(req)
-    conf = str((connection or {}).get("image_model") or DEFAULT_IMAGE_MODEL).strip()
-    if _secondary_model(conf, connection):
-        raise VaultError(f"Модель картинок «{conf}» — второго аккаунта; картинки в чате рисует только основной. "
-                         "Укажите во вкладке «Подключение» модель картинок без префикса аккаунта.")
-    return assert_primary(conf)
+    if req and ("image" in req or "banana" in req or "imagen" in req):
+        # Модель чата назвала свою модель картинок без аккаунта — аккаунт берём из настройки.
+        if "/" in req:
+            return req   # аккаунт или путь провайдера уже в имени
+        return split_prefix(conf, connection)[0] + req
+    return conf
 
 
 async def _download(url: str) -> str:

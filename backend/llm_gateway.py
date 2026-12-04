@@ -89,7 +89,7 @@ def _content_from_attachment(att: AttachmentIn) -> dict:
     """Превращает вложение в content-блок формата OpenAI/LiteLLM."""
     if getattr(att, "media_id", None):
         # Media Vault (2.32.0): большое видео/аудио — только ссылкой gs://
-        # из хранилища основного аккаунта, никогда base64.
+        # из хранилища Vault (gs:// или подписанная ссылка), никогда base64.
         if att.ref_uri:
             from backend.media_refs import ref_block
 
@@ -523,6 +523,67 @@ def _route_kwargs(connection: Optional[dict], model_name: str) -> dict:
             "api_key": api_key or DUMMY_PROXY_KEY,
         }
     return {"model": model_name}
+
+
+def _vault_denied(exc) -> bool:
+    """Ответ «нет доступа к файлу» (gs:// чужого проекта)."""
+    msg = str(exc or "").lower()
+    return ("403" in msg or "permission" in msg or "forbidden" in msg) and \
+        ("gs://" in msg or "storage" in msg or "permission" in msg)
+
+
+# Роли моделей (2.41.0): «Подключение» → «Маршрутизация задач». Значение — имя
+# модели на прокси как есть: с префиксом аккаунта — на тот аккаунт, без
+# префикса — на основной (первый) аккаунт; «@chat» — текущая модель чата
+# (на активном аккаунте). Пусто — значение по умолчанию роли.
+ROLE_DEFAULTS = {
+    "studio_model": "@chat",
+    "veo_model": "veo-3.1-fast-generate-001",
+    "image_model": "",            # пусто — connection.image_model (или модель картинок по умолчанию)
+    "music_model": "lyria-002",
+    "voice_director_model": "",   # пусто — быстрая модель (summary_model), иначе модель чата
+    "draft_model": "",            # пусто — быстрая модель (summary_model), иначе модель чата
+}
+CHAT = "@chat"
+
+
+def role_value(connection: Optional[dict], role: str) -> str:
+    r = (connection or {}).get("routing") or {}
+    v = str(r.get(role) or "").strip() if isinstance(r, dict) else ""
+    return v or ROLE_DEFAULTS.get(role, "")
+
+
+def explicit_route(connection: Optional[dict], model: str) -> dict:
+    """
+    Подключение, при котором имя модели уходит в прокси РОВНО таким, как задано:
+    активный аккаунт — первый (основной, без префикса), поэтому with_account
+    ничего не дописывает; префикс в самом имени выбирает свой аккаунт.
+    """
+    conn = dict(connection or {})
+    accounts = [a for a in conn.get("accounts") or [] if isinstance(a, dict)]
+    main = next((i for i, a in enumerate(accounts) if not str(a.get("prefix") or "").strip()), None)
+    if main is None:
+        conn["accounts"], conn["active_account"] = [], 0
+    else:
+        conn["active_account"] = main
+    return conn
+
+
+def route_role(connection: Optional[dict], role: str, chat_model: str = "", fast_default: bool = False) -> tuple[dict, str]:
+    """
+    (подключение, модель) для роли. «@chat» — модель чата на активном
+    аккаунте; пусто у «быстрых» ролей — summary_model (явный путь), иначе чат.
+    """
+    conn = connection or {}
+    v = role_value(conn, role)
+    chat = (chat_model or conn.get("default_model") or settings.DEFAULT_MODEL or "").strip()
+    if not v and fast_default:
+        # Быстрая модель по умолчанию — как у памяти: на активном аккаунте.
+        fast = (conn.get("summary_model") or "").strip()
+        return dict(conn), (fast or chat)
+    if not v or v == CHAT:
+        return dict(conn), chat
+    return explicit_route(conn, v), v
 
 
 def effective_model(params: Optional[GenerationParams], connection: Optional[dict]) -> str:
@@ -1169,13 +1230,12 @@ async def _stream_attempt(
     # обычных дефолтов — см. sampling_overrides выше.
     call_kwargs.update(_SAMPLING_OVERRIDES.get() or {})
     _apply_connection(call_kwargs, params, connection)
-    # Media Vault (2.32.0): файлы Vault лежат в хранилище ОСНОВНОГО аккаунта и
-    # через второй аккаунт не уходят никогда — ни на ходу, ни при
-    # перегенерации, «Продолжить», в группе или запасной моделью «acc2/…».
+    # Media Vault (2.41.0): модели аккаунта-владельца бакета получают gs://,
+    # моделям других аккаунтов — подписанная https-ссылка (по настройке Vault).
     from backend import media_vault
 
-    call_kwargs["messages"] = media_vault.guard_messages(call_kwargs["messages"], call_kwargs.get("model", ""),
-                                                         connection)
+    _vault_raw = call_kwargs["messages"]
+    call_kwargs["messages"] = media_vault.deliver_refs(_vault_raw, call_kwargs.get("model", ""), connection)
 
     # Рассуждения (thinking): уровень пользователя или авто-включение при файлах.
     # LiteLLM транслирует reasoning_effort в thinkingBudget Gemini.
@@ -1258,17 +1318,30 @@ async def _stream_attempt(
         try:
             response = await litellm.acompletion(**call_kwargs)
         except Exception as first:  # noqa: BLE001
+            # Файлы Vault по gs:// модель этого аккаунта прочитать не может (403) —
+            # один повтор с подписанными https-ссылками (режим «auto»).
+            if _vault_denied(first) and media_vault.has_vault_refs(call_kwargs["messages"]) \
+                    and media_vault.cfg()["delivery"] == "auto":
+                fixed = media_vault.deliver_refs(_vault_raw, call_kwargs.get("model", ""), connection, force=True)
+                if fixed is not _vault_raw:
+                    logging.getLogger("aichat.vault").info("Vault: gs:// недоступен модели — повтор ссылками")
+                    call_kwargs["messages"] = fixed
+                    response = await litellm.acompletion(**call_kwargs)
+                    first = None
+            if first is None:
+                pass
             # Прокси не принял stream_options — гасим учёт токенов НАВСЕГДА (до
             # перезапуска) и повторяем запрос без него. Статистика — не повод
             # ронять генерацию; в 📊 просто не появятся цифры.
-            if not (_ask_usage and _is_stream_options_rejection(str(first))):
+            elif not (_ask_usage and _is_stream_options_rejection(str(first))):
                 raise
-            logging.getLogger("aichat.usage").warning(
-                "Прокси не принял stream_options — учёт токенов отключён: %s", first
-            )
-            _ask_usage = False
-            call_kwargs.pop("stream_options", None)
-            response = await litellm.acompletion(**call_kwargs)
+            else:
+                logging.getLogger("aichat.usage").warning(
+                    "Прокси не принял stream_options — учёт токенов отключён: %s", first
+                )
+                _ask_usage = False
+                call_kwargs.pop("stream_options", None)
+                response = await litellm.acompletion(**call_kwargs)
         try:
             usage_stats.live_headers(call_kwargs.get("model", ""),
                                      (getattr(response, "_hidden_params", None) or {}).get("additional_headers"))
@@ -1561,23 +1634,19 @@ def _collect_tool_call(acc: list, tcd) -> None:
 async def generate_image_tool(prompt: str, refs: list, aspect: str, size: str, model: str,
                               connection: Optional[dict] = None) -> str:
     """
-    Картинка для инструмента чата (2.34.0) — всегда моделью ОСНОВНОГО аккаунта.
-    Без референсов — /images/generations с aspect_ratio и image_size (LiteLLM
+    Картинка для инструмента чата и Canvas — моделью из «Маршрутизации задач»
+    (2.41.0: любой аккаунт по префиксу в имени). Без референсов — /images/generations с aspect_ratio и image_size (LiteLLM
     передаёт их Gemini как imageConfig); с референсами (правка, тот же
     персонаж) — через чат-модель картинок, соотношение — в тексте запроса.
     Возвращает data:URI (или URL).
     """
-    from backend.media_vault import VaultError, _secondary_model, assert_primary
-
-    conn = {**(connection or {}), "active_account": 0}   # пустой префикс — основной аккаунт
-    model = assert_primary(model)
-    if _secondary_model(model, connection):
-        raise VaultError(f"«{model}» — модель второго аккаунта; картинки рисует только основной.")
+    # Модель — как выбрана в «Маршрутизации задач»: с префиксом аккаунта — тот
+    # аккаунт, без префикса — основной (имя уходит в прокси как есть).
+    conn = explicit_route(connection, model)
     if not refs:
         kwargs: dict = {"prompt": prompt, "n": 1, "timeout": max(120, first_timeout([], conn)),
                         "extra_body": {"aspect_ratio": aspect, "image_size": size},
                         **_route_kwargs(conn, model)}
-        assert_primary(kwargs["model"].replace("litellm_proxy/", ""))
         entry = debug_log.log_request("image-tool", kwargs["model"], kwargs.get("api_base"),
                                       {"prompt": prompt[:200], "aspect": aspect, "size": size})
         try:

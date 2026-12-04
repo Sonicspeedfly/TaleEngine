@@ -120,7 +120,8 @@ async def test_vault_file_of_other_chat_rejected(client, vault):
 
 
 @pytest.mark.asyncio
-async def test_secondary_account_gets_note_not_ref(client, vault):
+async def test_other_account_without_signing_still_gets_file(client, vault):
+    """2.41.0: запрета нет — без способа подписи модель другого аккаунта получает gs:// (а на 403 — ошибку Google)."""
     sid = _chat(client)
     mid = _upload(client, sid)
     await _set_gcs(mid)
@@ -133,7 +134,7 @@ async def test_secondary_account_gets_note_not_ref(client, vault):
                 "content": "смотри", "attachments": [{"type": "video", "name": "бой.mp4", "media_id": mid}]})
             _wait_done(client, r.json()["job_id"])
             sent = json.dumps(_fake_acompletion.captured["messages"], ensure_ascii=False)
-        assert "gs://main-bucket" not in sent and "Основной" in sent
+        assert "gs://main-bucket/te-vault/x.mp4" in sent and "переключитесь" not in sent
     finally:
         client.put("/api/settings/connection", json=saved)
 
@@ -148,15 +149,22 @@ def test_import_cannot_smuggle_media_id():
     assert metas == [{"type": "video", "name": "x"}]
 
 
-def test_assert_primary(monkeypatch):
-    from backend.config import settings
+def test_no_hardcoded_account_names_in_code():
+    """2.41.0: ни имён аккаунтов, ни проектов, ни бакетов в коде — только настройки."""
+    import pathlib
+    import re as _re
 
-    with pytest.raises(media_vault.VaultError):
-        media_vault.assert_primary("acc2/gemini-4-carbon")
-    monkeypatch.setattr(settings, "VAULT_FORBIDDEN", "proj-secret")
-    with pytest.raises(media_vault.VaultError):
-        media_vault.assert_primary("bucket-proj-secret")
-    assert media_vault.assert_primary("gemini-3.8-flash") == "gemini-3.8-flash"
+    root = pathlib.Path(__file__).resolve().parent.parent
+    bad = _re.compile(r"acc\\d|VAULT_FORBIDDEN|assert_primary|project-[0-9a-f]{4}|taleengine-files-")
+    hits = []
+    for f in list((root / "backend").glob("*.py")) + [root / "frontend" / "app.js"]:
+        if f.name == "telegram_runtime.py":
+            continue
+        for n, line in enumerate(f.read_text(encoding="utf-8").splitlines(), 1):
+            code = line.split("#", 1)[0] if f.suffix == ".py" else line
+            if bad.search(code):
+                hits.append(f"{f.name}:{n}: {line.strip()[:80]}")
+    assert not hits, hits
 
 
 def test_vault_tag_and_history():
@@ -238,40 +246,114 @@ def test_client_cannot_set_server_fields():
     assert a.ref_uri is None and a.vault_meta is None
 
 
-def test_guard_messages_blocks_secondary_account():
-    ref = {"type": "image_url", "image_url": {"url": "gs://main/te-vault/abc.mp4", "format": "video/mp4"}}
+@pytest.fixture
+def vault_cfg(monkeypatch):
+    """Настройки Vault на время теста (в памяти, как после сохранения)."""
+    def setup(**kw):
+        monkeypatch.setattr(media_vault, "_cfg", {"_saved": True, "bucket": "main", "link_secret": "s" * 64, **kw})
+    return setup
+
+
+def _sa_key(tmp_path):
+    import shutil
+    import subprocess
+
+    if not shutil.which("openssl"):
+        pytest.skip("нужен openssl для тестового ключа")
+    k = tmp_path / "k.pem"
+    subprocess.run(["openssl", "genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048", "-out", str(k)],
+                   check=True, capture_output=True)
+    return {"type": "service_account", "client_email": "sa@proj.iam.gserviceaccount.com", "private_key": k.read_text()}
+
+
+def test_vault_refs_owner_gets_gs_others_get_signed_https(vault_cfg, tmp_path):
+    ref = {"type": "image_url", "image_url": {"url": "gs://main/te-vault/0123456789abcdef.mp4", "format": "video/mp4"}}
     other = {"type": "image_url", "image_url": {"url": "gs://main/te-123.png", "format": "image/png"}}
     msgs = [{"role": "user", "content": [{"type": "text", "text": "см"}, ref, other]}]
-    conn = {"accounts": [{"name": "Основной", "prefix": ""}, {"name": "Сестра", "prefix": "sis/"}]}
-    assert media_vault.guard_messages(msgs, "litellm_proxy/gemini-3.8-flash", conn) is msgs
-    for model in ("litellm_proxy/acc2/gemini-4-carbon", "litellm_proxy/sis/gemini-4-carbon", "acc3/x"):
-        out = media_vault.guard_messages(msgs, model, conn)
-        assert out[0]["content"][1]["text"] == media_vault.NOTE_SECONDARY and out[0]["content"][2] is other
-    assert msgs[0]["content"][1] is ref   # исходник не тронут
+    conn = {"accounts": [{"name": "Основной", "prefix": ""}, {"name": "Сестра", "prefix": "sis/"}], "active_account": 0}
+    vault_cfg(creds_json=json.dumps(_sa_key(tmp_path)))
+    assert media_vault.deliver_refs(msgs, "litellm_proxy/gemini-3.8-flash", conn) is msgs   # владелец — gs://
+    out = media_vault.deliver_refs(msgs, "litellm_proxy/sis/gemini-4-carbon", conn)       # другой аккаунт
+    url = out[0]["content"][1]["image_url"]["url"]
+    assert url.startswith("https://storage.googleapis.com/main/te-vault/0123456789abcdef.mp4?X-Goog-Algorithm=")
+    assert "X-Goog-Signature=" in url and out[0]["content"][2] is other and msgs[0]["content"][1] is ref
+    # Активный аккаунт подключения тоже считается: модель без префикса на «sis/».
+    assert media_vault.deliver_refs(msgs, "gemini-x", {**conn, "active_account": 1}) is not msgs
+    vault_cfg(creds_json=json.dumps(_sa_key(tmp_path)), delivery="gs")
+    assert media_vault.deliver_refs(msgs, "sis/x", conn) is msgs
+    vault_cfg(creds_json=json.dumps(_sa_key(tmp_path)), delivery="signed")
+    assert media_vault.deliver_refs(msgs, "gemini-x", conn) is not msgs
+    vault_cfg(owner_prefix="sis/", public_url="https://chat.example.com")   # бакет второго аккаунта, ссылки TaleEngine
+    out = media_vault.deliver_refs(msgs, "gemini-x", conn)
+    assert out[0]["content"][1]["image_url"]["url"].startswith(
+        "https://chat.example.com/api/media/pub/te-vault/0123456789abcdef.mp4?e=")
+    assert media_vault.deliver_refs(msgs, "sis/gemini-x", conn) is msgs
+
+
+def test_signed_url_signature_verifies(tmp_path):
+    from backend import gsign
+
+    info = _sa_key(tmp_path)
+    sig = gsign.rs256(info["private_key"], b"data")
+    assert gsign.verify_rs256(info["private_key"], b"data", sig)
+    assert not gsign.verify_rs256(info["private_key"], b"other", sig)
 
 
 @pytest.mark.asyncio
-async def test_regenerate_through_secondary_account_sends_note(client, vault):
+async def test_other_account_reads_vault_by_link_and_403_retry(client, vault, vault_cfg):
+    """Модель другого аккаунта: ссылка TaleEngine вместо gs://; ссылка открывается без входа; 403 — повтор ссылкой."""
     sid = _chat(client)
     mid = _upload(client, sid)
-    await _set_gcs(mid, uri="gs://main-bucket/te-vault/x.mp4")
+    await _set_gcs(mid, uri=f"gs://main/te-vault/{mid}.mp4")
     saved = client.get("/api/settings/connection").json()
+    vault_cfg(public_url="http://testserver")
     try:
         with patch("backend.llm_gateway.litellm.acompletion", new=_fake_acompletion):
+            client.put("/api/settings/connection", json={**saved, "accounts": [
+                {"name": "Основной", "prefix": ""}, {"name": "Сестра", "prefix": "sis/"}], "active_account": 1})
             r = client.post(f"/api/sessions/{sid}/send", json={
                 "content": "смотри", "attachments": [{"type": "video", "name": "бой.mp4", "media_id": mid}]})
             _wait_done(client, r.json()["job_id"])
-            client.put("/api/settings/connection", json={**saved, "accounts": [
-                {"name": "Основной", "prefix": ""}, {"name": "Сестра", "prefix": "acc2/"}], "active_account": 1})
-            with client.websocket_connect(f"/ws/chat/{sid}") as ws:
-                ws.send_json({"type": "regenerate"})
-                for _ in range(50):
-                    if ws.receive_json()["type"] in ("done", "error"):
-                        break
             sent = json.dumps(_fake_acompletion.captured["messages"], ensure_ascii=False)
-        assert "te-vault" not in sent and "Основной" in sent
+        link = sent.split('"url": "')[1].split('"')[0] if "/api/media/pub/" in sent else ""
+        assert link.startswith("http://testserver/api/media/pub/te-vault/") and "gs://" not in sent
+        got = client.get(link.replace("http://testserver", ""))
+        assert got.status_code == 200 and got.content == RAW
+        assert client.get(link.replace("http://testserver", "").replace("s=", "s=0")).status_code == 403
+        # Свой аккаунт, но Google ответил 403 на gs:// — один повтор с https-ссылкой.
+        client.put("/api/settings/connection", json={**saved, "active_account": 0})
+        calls = []
+
+        async def deny_then_ok(**kw):
+            calls.append(json.dumps(kw["messages"], ensure_ascii=False))
+            if len(calls) == 1:
+                raise Exception("403 PERMISSION_DENIED: caller does not have storage.objects.get access to gs://main")
+            return await _fake_acompletion(**kw)
+        with patch("backend.llm_gateway.litellm.acompletion", new=deny_then_ok):
+            r = client.post(f"/api/sessions/{sid}/send", json={
+                "content": "ещё", "attachments": [{"type": "video", "name": "бой.mp4", "media_id": mid}]})
+            _wait_done(client, r.json()["job_id"])
+        assert "gs://main/te-vault" in calls[0] and "/api/media/pub/" in calls[1]
     finally:
         client.put("/api/settings/connection", json=saved)
+
+
+@pytest.mark.asyncio
+async def test_vault_settings_api_hot_and_secret_hidden(client, tmp_path):
+    from backend import media_vault as mv
+
+    before = client.get("/api/admin/vault").json()
+    key = json.dumps(_sa_key(tmp_path))
+    r = client.put("/api/admin/vault", json={"bucket": "gs://new-bucket/", "creds_json": key, "delivery": "signed",
+                                              "owner_prefix": "x"})
+    assert r.status_code == 200
+    body = r.json()
+    assert body["bucket"] == "new-bucket" and body["creds_json_set"] and body["owner_prefix"] == "x/"
+    assert body["signing"] == "gcs" and "PRIVATE KEY" not in r.text and body["service_account"].startswith("sa@")
+    assert mv.primary_bucket() == "new-bucket" and mv.cfg()["delivery"] == "signed"   # сразу, без перезапуска
+    assert client.put("/api/admin/vault", json={"creds_json": "{oops"}).status_code == 400
+    client.put("/api/admin/vault", json={**before, "clear_creds_json": True, "bucket": before["bucket"] or "",
+                                         "delivery": "auto", "owner_prefix": ""})
 
 
 def test_chunk_over_limit_rejected_before_reading(client, vault):

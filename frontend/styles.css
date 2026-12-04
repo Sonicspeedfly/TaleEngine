@@ -2624,3 +2624,7 @@ body.canvas-resizing iframe, body.canvas-resizing .canvas-doc-scroll { pointer-e
   .canvas-docsel { max-width: 46vw; }
   .canvas-title { flex-basis: 100%; order: 5; }
 }
+
+/* ---------- 2.41.0: голос по модели ---------- */
+.voice-half { flex: 1 1 160px; min-width: 0; }
+.voice-labels { font-style: italic; }

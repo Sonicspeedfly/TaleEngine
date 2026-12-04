@@ -96,9 +96,9 @@ def test_voice_message_end_to_end_and_cache(client, eleven):
         assert tts["key"] == "sk_test_key" and tts["body"]["model_id"] == "eleven_v4"
         # Eleven v4: только стабильность и сходство.
         assert tts["body"]["voice_settings"] == {"stability": 0.4, "similarity_boost": 0.9}
-        # Режиссёр — строго основной аккаунт: без acc2/, активный — основной.
+        # Режиссёр по умолчанию — быстрая модель на активном аккаунте (как память).
         llm = eleven["llm"][0]
-        assert llm["model"] == "gemini-flash" and llm_gateway.account_prefix(llm["conn"]) == ""
+        assert llm["model"] == "gemini-flash" and llm_gateway.account_prefix(llm["conn"]) == "acc2/"   # 2.41.0: как у памяти — активный аккаунт
         assert "хрипловатая" in llm["messages"][0]["content"]
         # Файл — в media/speech и отдаётся по ссылке.
         audio = client.get(out["audio_url"])
@@ -192,7 +192,8 @@ async def test_sweep_removes_orphan_speech(tmp_path, monkeypatch):
 
 def test_settings_per_model_and_text_cleanup():
     s = speech.char_voice({"voice_settings": {"stability": 0.7, "similarity_boost": "x", "style": 2}})["voice_settings"]
-    assert s == {"stability": 0.7, "similarity_boost": 0.8, "style": 1.0, "use_speaker_boost": True}
+    assert s == {"stability": 0.7, "similarity_boost": 0.75, "style": 1.0, "use_speaker_boost": True,
+                 "clone_strength": 0.0}
     assert speech.api_settings("eleven_v3", s)["stability"] == 0.5          # v3 — ступени 0 / 0.5 / 1
     assert set(speech.api_settings("eleven_multilingual_v2", s)) == {"stability", "similarity_boost", "style",
                                                                       "use_speaker_boost"}

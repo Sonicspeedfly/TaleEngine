@@ -18,7 +18,7 @@ Veo Studio (2.36.0): режиссёрский режим чата — модел
     Мастер 1080p — в чат (скачать), копия 480p — модели на проверку.
 
 Всё — только ОСНОВНЫМ аккаунтом: модели без префикса аккаунта, хранилище —
-бакет основного проекта (см. media_vault.assert_primary).
+бакет Media Vault из «Подключения».
 """
 from __future__ import annotations
 
@@ -251,11 +251,27 @@ async def _list(tc) -> dict:
         for r in rows][:200]}}
 
 
-def _veo_model(requested) -> str:
-    m = str(requested or DEFAULT_VEO).strip()
-    if not m.startswith("veo-") or "/" in m:
-        m = DEFAULT_VEO
-    return media_vault.assert_primary(m)
+def split_prefix(model: str, connection: dict | None) -> tuple[str, str]:
+    """«префикс аккаунта» + «имя модели» по списку аккаунтов подключения."""
+    name = (model or "").strip()
+    prefixes = [str(a.get("prefix") or "").strip() for a in (connection or {}).get("accounts") or []
+                if isinstance(a, dict)]
+    hit = next((p for p in sorted(prefixes, key=len, reverse=True) if p and name.startswith(p)), "")
+    return hit, name[len(hit):]
+
+
+def _veo_model(tc, requested) -> str:
+    """
+    Модель Veo (2.41.0): из «Маршрутизации задач» (аккаунт — префиксом). Модель
+    чата может попросить другой вариант Veo (fast/full/lite) — на том же аккаунте.
+    """
+    from backend import llm_gateway
+
+    prefix, base = split_prefix(llm_gateway.role_value(tc.connection, "veo_model") or DEFAULT_VEO, tc.connection)
+    req = str(requested or "").strip()
+    if req.startswith("veo-") and "/" not in req:
+        base = req
+    return prefix + (base or DEFAULT_VEO)
 
 
 def _proxy(tc) -> tuple[str, dict]:
@@ -281,7 +297,7 @@ async def _veo(tc, args: dict) -> dict:
     if tc.veo_seconds + dur > budget:
         raise VaultError(f"Бюджет Veo на этот ответ — {budget} с, уже снято {tc.veo_seconds} с. Спроси "
                          "пользователя, продолжать ли (следующим сообщением), или сократи план.")
-    model = _veo_model(args.get("model"))
+    model = _veo_model(tc, args.get("model"))
     size = "720x1280" if args.get("aspect_ratio") == "9:16" else "1280x720"
     base, headers = _proxy(tc)
     data = {"model": model, "prompt": str(args.get("prompt") or "")[:4000], "seconds": str(dur), "size": size}
@@ -350,12 +366,21 @@ async def _music(tc, args: dict) -> dict:
     tc.music_count = getattr(tc, "music_count", 0) + 1
     if tc.music_count > MAX_MUSIC_PER_TURN:
         raise VaultError(f"Лимит: не больше {MAX_MUSIC_PER_TURN} треков Lyria за ответ.")
-    token, info = await gcp_billing.access_token("")
-    project = media_vault.assert_primary(info.get("quota_project") or "")
+    from backend import llm_gateway
+
+    # Модель и аккаунт — из «Маршрутизации задач»: «префикс/lyria-002» → вход
+    # Google этого аккаунта (~/.gcloud-<имя>), без префикса — вход сервера.
+    prefix, lyria = split_prefix(llm_gateway.role_value(tc.connection, "music_model") or LYRIA_MODEL, tc.connection)
+    adc = gcp_billing.account_adc(prefix) if prefix else ""
+    if adc and not os.path.exists(adc):
+        raise VaultError(f"Для аккаунта «{prefix}» нет входа Google ({adc}) — выполните на сервере "
+                         f"CLOUDSDK_CONFIG={os.path.dirname(adc)} gcloud auth application-default login")
+    token, info = await gcp_billing.access_token(adc)
+    project = info.get("quota_project") or ""
     if not project:
-        raise VaultError("Не знаю проект основного аккаунта (quota project входа Google)")
+        raise VaultError("Не знаю проект Google этого аккаунта (quota project входа Google)")
     url = (f"https://us-central1-aiplatform.googleapis.com/v1/projects/{project}/locations/us-central1/"
-           f"publishers/google/models/{LYRIA_MODEL}:predict")
+           f"publishers/google/models/{lyria or LYRIA_MODEL}:predict")
     body = {"instances": [{"prompt": str(args.get("prompt") or "")[:2000],
                            **({"negative_prompt": str(args["negative_prompt"])[:500]} if args.get("negative_prompt") else {})}],
             "parameters": {"sample_count": 1}}

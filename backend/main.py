@@ -211,6 +211,10 @@ async def lifespan(app: FastAPI):
     media_refs.uploader.start()
     # Media Vault: копии в Google, прерванные перезапуском, — заново; брошенные
     # загрузки и файлы удалённых сообщений — с диска и из бакета (2.32.0).
+    try:
+        await media_vault.load_settings()   # настройки Vault из базы (2.41.0)
+    except Exception:  # noqa: BLE001 — без них Vault работает на начальных значениях
+        logging.getLogger("aichat").exception("Vault: настройки не прочитались")
     media_vault.start_background()
     # Сжатые копии аватарок и фонов, которых ещё нет (база из прошлых версий) —
     # фоном, по одной: до их готовности списки отдают исходники, как раньше.
@@ -307,7 +311,9 @@ class AccessMiddleware(BaseHTTPMiddleware):
 
     async def dispatch(self, request, call_next):
         path = request.url.path
-        if not (path.startswith("/api/") and path not in _OPEN_PATHS):
+        # /api/media/pub/… — временные подписанные ссылки на файлы Vault для
+        # моделей (2.41.0): доступ проверяет подпись, а не вход.
+        if not (path.startswith("/api/") and path not in _OPEN_PATHS) or path.startswith("/api/media/pub/"):
             return await call_next(request)
 
         sec = admin_service.security_cache()
@@ -2858,6 +2864,112 @@ async def vault_info(media_id: str, token: str = "", x_user_token: str | None = 
     return media_vault.serialize(item)
 
 
+# ---------- Media Vault: хранилище и доставка моделям (2.41.0) ----------
+
+def _vault_admin(user):
+    if user is not None and user.role != "admin":
+        raise HTTPException(403, "Только администратор")
+
+
+@app.get("/api/admin/vault")
+async def vault_settings_get(user=Depends(current_user)):
+    _vault_admin(user)
+    return media_vault.public_cfg()
+
+
+@app.put("/api/admin/vault")
+async def vault_settings_put(payload: dict = Body(...), user=Depends(current_user),
+                             db: AsyncSession = Depends(get_session)):
+    """Бакет, вход, чей бакет и доставка файлов — сохраняются и действуют сразу."""
+    _vault_admin(user)
+    try:
+        cfg = await media_vault.save_settings(db, payload if isinstance(payload, dict) else {})
+    except media_vault.VaultError as exc:
+        raise HTTPException(400, str(exc))
+    return media_vault.public_cfg(cfg)
+
+
+@app.get("/api/media/pub/{obj:path}")
+async def vault_public_link(obj: str, request: Request, e: int = 0, s: str = "",
+                            db: AsyncSession = Depends(get_session)):
+    """
+    Временная подписанная ссылка TaleEngine на файл Vault — для модели, которой
+    недоступен gs:// бакета (аккаунт другого проекта), когда нет ключа
+    сервисного аккаунта для подписи GCS. Проверяется подпись и срок.
+    """
+    import hmac
+    import time as _t
+
+    sig = media_vault.link_sig(obj, e)
+    if (e < int(_t.time()) or not sig or not re.fullmatch(r"[0-9a-f]{40}", s or "")
+            or not hmac.compare_digest(s, sig) or not media_vault.PUB_OBJ_RE.match(obj) or ".." in obj):
+        raise HTTPException(403, "Ссылка недействительна или истекла")
+    m = re.match(r"^te-vault/([a-f0-9]{16})\.[a-z0-9]{1,6}$", obj)
+    item = await db.get(models.MediaItem, m.group(1)) if m else None
+    if item is not None and item.status == "stored" and item.path and os.path.exists(item.path):
+        return await _serve_file(item.path, item.mime, request)
+    # Нет файла на диске (отрезок, копия для проверки) — отдаём из бакета.
+    import httpx
+
+    token, quota = await media_vault._gcs_token()
+    headers = {"Authorization": f"Bearer {token}"}
+    if quota:
+        headers["x-goog-user-project"] = quota
+    url = (f"https://storage.googleapis.com/storage/v1/b/{urllib.parse.quote(media_vault.primary_bucket())}/o/"
+           f"{urllib.parse.quote(obj, safe='')}?alt=media")
+    client = httpx.AsyncClient(timeout=httpx.Timeout(60, read=600))
+    resp = await client.send(client.build_request("GET", url, headers=headers), stream=True)
+    if resp.status_code >= 300:
+        await resp.aclose()
+        await client.aclose()
+        raise HTTPException(404, "Файла нет в хранилище")
+
+    async def body():
+        try:
+            async for chunk in resp.aiter_bytes(1024 * 1024):
+                yield chunk
+        finally:
+            await resp.aclose()
+            await client.aclose()
+    return StreamingResponse(body(), media_type=resp.headers.get("content-type") or "application/octet-stream",
+                             headers={k: v for k, v in (("Content-Length", resp.headers.get("content-length")),)
+                                      if v})
+
+
+async def _serve_file(path: str, mime: str, request: Request):
+    """Файл с диска с поддержкой Range (перемотка без скачивания целиком)."""
+    size = os.path.getsize(path)
+    start, end = 0, size - 1
+    rng = request.headers.get("range", "")
+    m = re.match(r"bytes=(\d*)-(\d*)$", rng.strip())
+    partial = bool(m and (m.group(1) or m.group(2)))
+    if partial:
+        if m.group(1):
+            start = int(m.group(1))
+            end = min(int(m.group(2)), size - 1) if m.group(2) else size - 1
+        else:
+            start = max(0, size - int(m.group(2)))
+        if start >= size or start > end:
+            return Response(status_code=416, headers={"Content-Range": f"bytes */{size}"})
+
+    def chunks():
+        with open(path, "rb") as fh:
+            fh.seek(start)
+            left = end - start + 1
+            while left > 0:
+                data = fh.read(min(1024 * 1024, left))
+                if not data:
+                    break
+                left -= len(data)
+                yield data
+
+    headers = {"Accept-Ranges": "bytes", "Content-Length": str(end - start + 1),
+               "Cache-Control": "private, max-age=3600"}
+    if partial:
+        headers["Content-Range"] = f"bytes {start}-{end}/{size}"
+    return StreamingResponse(chunks(), status_code=206 if partial else 200, media_type=mime, headers=headers)
+
+
 @app.get("/api/media/v/{media_id}")
 async def vault_file(media_id: str, request: Request, token: str = "",
                      x_user_token: str | None = Header(default=None), db: AsyncSession = Depends(get_session)):
@@ -3622,7 +3734,8 @@ async def _canvas_export_bytes(db, canvas, fmt: str) -> bytes:
     doc_html = canvas_docs.render_html(canvas.content or "", canvas.title, template, images)
     if fmt == "html":
         return doc_html.encode("utf-8")
-    pdf, _how = await asyncio.to_thread(canvas_docs.html_to_pdf, doc_html)
+    conn = await get_connection(db)
+    pdf, _how = await asyncio.to_thread(canvas_docs.html_to_pdf, doc_html, 120, conn.get("pdf_chrome") or "")
     if pdf:
         return pdf
     return await asyncio.to_thread(document_service.markdown_to_pdf, canvas.content or "", canvas.title)
@@ -4278,15 +4391,25 @@ async def _start_user_turn(session_id, content, attachments, params, db, reply_t
     tc_new.canvas = canvas_on
     tc_new.canvas_id = open_canvas.id if open_canvas is not None else None
     tc_new.owner_id = int(sess.owner_id or 0)
+    tc_new.chat_model = _effective_model(params, connection)
+    # «Мозг» Veo Studio (2.41.0): в ходе со Студией отвечает модель из
+    # «Маршрутизации задач» (по умолчанию — модель чата). Как и модель чата, она
+    # идёт на активный аккаунт, а с префиксом в имени — на свой. Подключение
+    # хода не подменяется: запасная модель и повторы остаются на том же аккаунте.
+    gen_params, gen_conn = params, connection
+    if getattr(params, "studio", False):
+        brain = llm_gateway.role_value(connection, "studio_model")
+        if brain and brain != llm_gateway.CHAT:
+            gen_params = params.model_copy(update={"model": brain})
     tool_tok = chat_tools.bind(tc_new)
     try:
         await generation_manager.start(
             job_id,
             session_id,
             messages,
-            params,
-            on_complete=_make_persist_new(_effective_model(params, connection)),
-            connection=connection,
+            gen_params,
+            on_complete=_make_persist_new(_effective_model(gen_params, gen_conn)),
+            connection=gen_conn,
             kind="send",
         )
     finally:
@@ -5141,7 +5264,7 @@ async def _resolve_vault(session_id: int, user, atts) -> list:
                 models.MediaItem.id.in_(ids), models.MediaItem.session_id == session_id))).scalars().all()}
             return rows, await get_connection(db)
 
-    rows, conn = await _rows()
+    rows, _conn = await _rows()
     for mid in ids:
         item = rows.get(mid)
         if item is None or item.status != "stored" or item.owner_id != drafts.owner_of(user):
@@ -5150,18 +5273,16 @@ async def _resolve_vault(session_id: int, user, atts) -> list:
         # Копия в Google почти готова (браузер ждёт её до отправки) — коротко ждём.
         for mid in ids:
             await media_vault.wait_ready(mid, 120)
-        rows, conn = await _rows()
-    prefix = account_prefix(conn)
+        rows, _conn = await _rows()
     for a in atts:
         if not a.media_id:
             continue
         item = rows[a.media_id]
         meta = media_vault.meta_of(item)
         a.type, a.mime, a.name, a.data, a.draft_fid = meta["type"], item.mime, item.name, "", None
-        if prefix:
-            meta["why"] = ("файлы Media Vault лежат в хранилище ОСНОВНОГО аккаунта, а ответ идёт через "
-                           "другой — переключитесь на «Основной»")
-        elif not meta.get("uri"):
+        # Модели любого аккаунта получают файл: gs:// или подписанной ссылкой —
+        # это решает media_vault.deliver_refs при самом запросе (2.41.0).
+        if not meta.get("uri"):
             meta["why"] = "копия в хранилище Google не готова" + (f" ({item.gcs_error[:200]})" if item.gcs_error else "")
         a.ref_uri = None if meta.get("why") else meta["uri"]
         a.vault_meta = meta
