@@ -69,6 +69,7 @@ from backend import (
     llm_gateway,
     media_refs,
     media_vault,
+    chat_tools,
     memory_service,
     messenger,
     models,
@@ -101,6 +102,7 @@ from backend.database import AsyncSessionLocal, get_session, init_db
 from backend.generation import generation_manager
 from backend.horae_memory import build_context_from_db, messages_to_history_db
 from backend.llm_gateway import (
+    _attachment_data_uri,
     account_prefix,
     build_user_content,
     complete,
@@ -613,6 +615,13 @@ def _make_persist_new(model_used: str):
                 horae=horae_engine.with_meta(None, 0, meta) if meta else None,
             )
             db.add(msg)
+            # Картинки, нарисованные инструментом в этом ответе (2.34.0), — вложениями ответа.
+            tc = chat_tools.current()
+            if tc is not None and tc.images:
+                await db.flush()
+                msg.attachments = await store_attachments(db, msg.id, [
+                    AttachmentIn(type="image", data=im["data"], mime=im["mime"], name=im["name"])
+                    for im in tc.images if str(im.get("data") or "").startswith("data:")])
             await db.commit()
             message_id = msg.id
         # Ход завершён — возможно, пора освежить авто-сводку (фоном, не ждём).
@@ -4096,15 +4105,24 @@ async def _start_user_turn(session_id, content, attachments, params, db, reply_t
     media_refs.enqueue_message(msg.attachments, params, connection)
 
     job_id = uuid.uuid4().hex
-    await generation_manager.start(
-        job_id,
-        session_id,
-        messages,
-        params,
-        on_complete=_make_persist_new(_effective_model(params, connection)),
-        connection=connection,
-        kind="send",
-    )
+    # Инструменты чата (2.34.0): картинка по ходу ответа. Контекст привязан к
+    # задаче хода (она копирует его при создании) и снимается сразу после.
+    tool_tok = chat_tools.bind(chat_tools.ToolContext(
+        session_id=session_id, connection=connection,
+        current_images=[_attachment_data_uri(a, a.mime or "image/png") for a in attachments or []
+                        if a.type == "image" and not a.media_id and a.data]))
+    try:
+        await generation_manager.start(
+            job_id,
+            session_id,
+            messages,
+            params,
+            on_complete=_make_persist_new(_effective_model(params, connection)),
+            connection=connection,
+            kind="send",
+        )
+    finally:
+        chat_tools.unbind(tool_tok)
     return job_id
 
 

@@ -176,6 +176,7 @@ def build_user_content(text: str, attachments: list[AttachmentIn], current: bool
             "(видео — просмотри по кадрам, кто/что в кадре; аудио — прослушай полностью). "
             "НЕ путай их с файлами из более ранних сообщений и не переноси выводы оттуда.]"
         )})
+    n_img = 0
     for att in attachments:
         name = (att.name or "").strip()
         if _is_media_att(att):
@@ -183,7 +184,11 @@ def build_user_content(text: str, attachments: list[AttachmentIn], current: bool
             label = f"[Файл {where}"
             if name:
                 label += f": «{name}»"
-            label += f" — {_media_kind_ru(att)}]"
+            hid = ""
+            if current and att.type == "image" and not getattr(att, "media_id", None):
+                hid = f" · id=u{n_img}"   # референс для инструмента картинок (2.34.0)
+                n_img += 1
+            label += f" — {_media_kind_ru(att)}{hid}]"
             blocks.append({"type": "text", "text": label})
         blocks.append(_content_from_attachment(att))
     return blocks
@@ -341,7 +346,8 @@ def _merge_params(params: Optional[GenerationParams]) -> dict:
             # контекста, а не сэмплинг-параметры litellm.
             if key in ("model", "disable_safety", "web_access", "send_avatars",
                        "reasoning_effort", "file_reasoning", "context_tokens",
-                       "knowledge_chars", "files_window", "safety_preset", "safety_overrides"):
+                       "knowledge_chars", "files_window", "safety_preset", "safety_overrides",
+                       "image_tool"):
                 continue
             merged[key] = value
     return merged
@@ -869,7 +875,7 @@ async def stream_completion(
             media_refs.note_success(used, params, connection)
             return
         except Exception as exc:  # noqa: BLE001
-            if started:
+            if started or _tools_ran():
                 raise
             error = exc
 
@@ -890,7 +896,7 @@ async def stream_completion(
                 media_refs.note_success(used, params, connection)
                 return
             except Exception as exc:  # noqa: BLE001
-                if started:
+                if started or _tools_ran():
                     raise
                 error = exc
 
@@ -1016,6 +1022,14 @@ CONTEXT_NOTE_HEADER = ("[Служебный контекст движка для
                        "учитывай его и следуй его указаниям, но не пересказывай его]")
 
 
+def _tools_ran() -> bool:
+    """Инструмент чата уже отработал (картинка оплачена) — ход начат, повторять с нуля нельзя."""
+    from backend import chat_tools
+
+    tc = chat_tools.current()
+    return bool(tc is not None and tc.ran)
+
+
 def cache_friendly_messages(messages: list[dict]) -> list[dict]:
     """
     Хвост хода — подряд идущие system прямо перед последней репликой
@@ -1070,7 +1084,70 @@ async def _stream_once(
     ref_mb: float = 0.0,
     media=None,
 ) -> AsyncGenerator[str, None]:
-    """Одна попытка запроса к модели со стримом (см. stream_completion)."""
+    """
+    Одна попытка ответа модели — с раундами инструментов (2.34.0): модель
+    вызвала инструмент (картинка в чате) — выполняем, добавляем результат в
+    разговор и продолжаем тот же ответ. Без инструментов — один запрос.
+    """
+    from backend import chat_tools
+
+    tc = chat_tools.current() if kind == "chat" else None
+    if tc is not None and params is not None and (params.web_access or not params.image_tool):
+        tc = None   # поиск Google и свои инструменты вместе Gemini принимает не везде
+    # Хвост хода сворачиваем ОДИН раз: раунды с инструментами дописываются
+    # после него, и начало запроса (кэш провайдера) у всех раундов одинаковое.
+    msgs = cache_friendly_messages(messages)
+    said = False      # в ответе уже есть текст
+    ran = False       # инструмент уже работал (картинка оплачена)
+    for rnd in range(chat_tools.MAX_ROUNDS + 1):
+        captured: list = []
+        round_text: list = []
+        tools = tc.specs() if tc is not None and rnd < chat_tools.MAX_ROUNDS else None
+        first = True
+        try:
+            async for token in _stream_attempt(msgs, params, connection, on_thought, kind, ref_mb, media,
+                                               tools=tools, captured=captured, round_text=round_text,
+                                               allow_empty=ran):
+                if first and ran and said:
+                    yield "\n\n"   # текст после картинки — новым абзацем
+                first = False
+                said = True
+                yield token
+        except Exception as exc:  # noqa: BLE001
+            if not ran:
+                raise
+            # Картинка уже нарисована и оплачена, а комментарий модели не дошёл
+            # (429, обрыв): ответ сохраняем с картинкой и честной пометкой.
+            logging.getLogger("aichat.llm").warning("После картинки модель не ответила: %s", exc)
+            yield ("\n\n" if said else "") + f"🎨 (картинка готова; комментарий модели не дошёл: {str(exc)[:200]})"
+            return
+        if not captured:
+            if ran and not said:
+                yield "🎨"   # модель промолчала после картинки — ответ не пустой, картинка сохранится
+            return
+        if on_thought:
+            try:   # пока рисуется картинка (десятки секунд), человек видит, что идёт
+                on_thought("\n🎨 Рисую картинку…\n")
+            except Exception:  # noqa: BLE001
+                pass
+        ran = True
+        msgs = list(msgs) + await tc.run(captured, "".join(round_text))
+
+
+async def _stream_attempt(
+    messages: list[dict],
+    params: Optional[GenerationParams] = None,
+    connection: Optional[dict] = None,
+    on_thought=None,
+    kind: str = "chat",
+    ref_mb: float = 0.0,
+    media=None,
+    tools: list | None = None,
+    captured: list | None = None,
+    round_text: list | None = None,
+    allow_empty: bool = False,
+) -> AsyncGenerator[str, None]:
+    """Один запрос к модели со стримом (см. stream_completion, _stream_once)."""
     call_kwargs: dict = {
         "messages": cache_friendly_messages(messages),
         "stream": True,
@@ -1112,6 +1189,11 @@ async def _stream_once(
     if params and params.web_access:
         call_kwargs["tools"] = [{"googleSearch": {}}]
         allowed_params.append("tools")
+    elif tools:
+        # Инструменты чата (2.34.0): модель может сама нарисовать картинку.
+        call_kwargs["tools"] = tools
+        call_kwargs["tool_choice"] = "auto"
+        allowed_params += ["tools", "tool_choice"]
 
     if allowed_params:
         call_kwargs["allowed_openai_params"] = allowed_params
@@ -1213,6 +1295,8 @@ async def _stream_once(
                         on_thought(rc)
                     except Exception:  # noqa: BLE001 — показ мыслей не роняет стрим
                         pass
+            for tcd in (getattr(choice.delta, "tool_calls", None) or []) if captured is not None else []:
+                _collect_tool_call(captured, tcd)
             delta = choice.delta.content
             if delta:
                 text += delta
@@ -1229,7 +1313,11 @@ async def _stream_once(
             # него взято из кэша провайдера (дешёвая часть) и сколько сгенерировано.
             entry["usage"] = usage
             usage_stats.record(kind, call_kwargs["model"], usage)
-        if not text:
+        if captured:
+            entry["tool_calls"] = [c.get("name") for c in captured]
+        if round_text is not None:
+            round_text.append(text)
+        if not text and not captured and not allow_empty:
             # Стрим завершился «успешно», но контента НЕТ. Молчать нельзя — иначе
             # пользователь видит «ничего» без объяснений. Диагноз ставим по
             # finish_reason: настраиваемый фильтр (лечится порогами), НЕотключаемый
@@ -1439,6 +1527,71 @@ async def generate_image(
         item.get("url") if isinstance(item, dict) else None
     )
     return url or ""
+
+
+def _collect_tool_call(acc: list, tcd) -> None:
+    """Склейка вызова инструмента из кусков стрима (id, имя, аргументы по частям)."""
+    get = (lambda o, k: o.get(k)) if isinstance(tcd, dict) else (lambda o, k: getattr(o, k, None))
+    idx = get(tcd, "index")
+    idx = len(acc) if idx is None else int(idx)
+    while len(acc) <= idx:
+        acc.append({"id": "", "name": "", "arguments": ""})
+    c = acc[idx]
+    if get(tcd, "id"):
+        c["id"] = get(tcd, "id")
+    fn = get(tcd, "function")
+    if fn is not None:
+        fget = (lambda k: fn.get(k)) if isinstance(fn, dict) else (lambda k: getattr(fn, k, None))
+        if fget("name"):
+            c["name"] = fget("name")
+        if fget("arguments"):
+            c["arguments"] += fget("arguments")
+    psf = get(tcd, "provider_specific_fields")
+    if psf:
+        c["provider_specific_fields"] = dict(psf) if not isinstance(psf, dict) else psf
+    if not c["id"]:
+        c["id"] = f"call_{idx}"
+
+
+async def generate_image_tool(prompt: str, refs: list, aspect: str, size: str, model: str,
+                              connection: Optional[dict] = None) -> str:
+    """
+    Картинка для инструмента чата (2.34.0) — всегда моделью ОСНОВНОГО аккаунта.
+    Без референсов — /images/generations с aspect_ratio и image_size (LiteLLM
+    передаёт их Gemini как imageConfig); с референсами (правка, тот же
+    персонаж) — через чат-модель картинок, соотношение — в тексте запроса.
+    Возвращает data:URI (или URL).
+    """
+    from backend.media_vault import VaultError, _secondary_model, assert_primary
+
+    conn = {**(connection or {}), "active_account": 0}   # пустой префикс — основной аккаунт
+    model = assert_primary(model)
+    if _secondary_model(model, connection):
+        raise VaultError(f"«{model}» — модель второго аккаунта; картинки рисует только основной.")
+    if not refs:
+        kwargs: dict = {"prompt": prompt, "n": 1, "timeout": max(120, first_timeout([], conn)),
+                        "extra_body": {"aspect_ratio": aspect, "image_size": size},
+                        **_route_kwargs(conn, model)}
+        assert_primary(kwargs["model"].replace("litellm_proxy/", ""))
+        entry = debug_log.log_request("image-tool", kwargs["model"], kwargs.get("api_base"),
+                                      {"prompt": prompt[:200], "aspect": aspect, "size": size})
+        try:
+            response = await litellm.aimage_generation(**kwargs)
+            item = response.data[0]
+            b64 = getattr(item, "b64_json", None) or (item.get("b64_json") if isinstance(item, dict) else None)
+            url = getattr(item, "url", None) or (item.get("url") if isinstance(item, dict) else None)
+            if b64 or url:
+                debug_log.finish(entry, "ok", preview="(картинка)")
+                return ("data:image/png;base64," + b64) if b64 else url
+            debug_log.finish(entry, "error", error="пустой ответ")
+        except Exception as exc:  # noqa: BLE001 — модель не умеет /images: пробуем чатом
+            debug_log.finish(entry, "error", error=str(exc))
+            log = logging.getLogger("aichat.image")
+            log.info("images/generations не вышло (%s) — пробую чатом", str(exc)[:200])
+    text = (f"{prompt}\n\nAspect ratio: {aspect}. Output resolution: {size}. "
+            + ("Use the attached images as references (keep the same character/details; apply the requested "
+               "changes)." if refs else ""))
+    return await generate_image_chat(text, refs, {**conn, "image_model": model})
 
 
 def _extract_image_from_message(msg) -> str:

@@ -208,6 +208,7 @@ createApp({
         safety_overrides: {},     // точечные пороги по категориям (важнее пресета)
         send_avatars: false,
         web_access: false,
+        image_tool: true,       // 2.34.0: модель сама рисует/правит картинки по ходу чата
         assistant_mode: false,  // весь чат без отыгрыша (разовый аналог — ((…)) или /ooc)
         reasoning_effort: "",   // "" авто | disable | low | medium | high
         file_reasoning: true,   // авто-включать рассуждения при файлах
@@ -6299,6 +6300,13 @@ createApp({
     },
 
     // ---------- Генерация арта (по описанию / последней сцене / общей картине) ----------
+    // 2.34.0: арт идёт ВНУТРИ разговора — модель сама рисует инструментом, видит
+    // весь контекст, картинка остаётся в её ответе и её можно обсуждать и править.
+    // Старый отдельный запрос — только для группы или когда инструмент выключен.
+    chatArtOn() {
+      return !!(this.params && this.params.image_tool !== false && !this.params.web_access && !this.currentIsGroup
+        && !this.isMessengerChat);
+    },
     async generateArt(mode) {
       this.artMenu = false;
       if (!this.sessionId) return;
@@ -6306,6 +6314,14 @@ createApp({
       if (mode === "prompt") {
         this.composerMode = "art";
         this.chatError = "";
+        return;
+      }
+      if (this.chatArtOn() && !this.streaming) {
+        const ask = mode === "scene"
+          ? "🎨 Нарисуй кадр по последней сцене: сам составь подробный промпт из разговора (кто, где, свет, ракурс), 16:9."
+          : "🎨 Нарисуй общую картину нашей истории: главные герои и место, сам составь подробный промпт, 16:9.";
+        this.input = this.input.trim() ? this.input.trim() + "\n\n" + ask : ask;
+        this.send();
         return;
       }
       this.chatError = "";
@@ -6325,6 +6341,13 @@ createApp({
     async sendArt() {
       const desc = this.input.trim();
       if (!desc && this.pendingAttachments.length === 0) return;
+      if (this.chatArtOn()) {
+        // Описание уходит обычной репликой — модель нарисует инструментом, фото
+        // из поля станут референсами (u0, u1…).
+        this.composerMode = "text";
+        this.input = "🎨 Нарисуй: " + (desc || "по приложенным фото");
+        return this.send();
+      }
       // Чат, где нажали: пока дочитываются файлы, могли открыть другой — тогда
       // не отправляем (описание и файлы остаются в черновике своего чата).
       const sid = this.sessionId;
@@ -9777,6 +9800,8 @@ createApp({
           </details>
           <label class="check"><input type="checkbox" v-model="params.send_avatars" /> Показывать нейросети аватары (внешность персонажа и ролевика)</label>
           <label class="check"><input type="checkbox" v-model="params.web_access" /> 🌐 Доступ в интернет (веб-поиск на каждый запрос)</label>
+          <label class="check"><input type="checkbox" v-model="params.image_tool" /> 🎨 Картинки по ходу разговора (модель сама рисует и правит)</label>
+          <p class="muted" style="margin:2px 0 10px">Попросите «нарисуй…», «поправь картинку: убери шипы», «тот же персонаж, но ночью» — модель сама составит промпт из разговора, нарисует моделью картинок основного аккаунта (соотношение сторон и размер — какие попросите), увидит результат и прокомментирует. Картинка остаётся в ответе. Генерация платная; с веб-поиском одновременно не работает.</p>
           <label class="check"><input type="checkbox" v-model="params.assistant_mode" /> 🎓 Режим ассистента — без отыгрыша</label>
           <p class="muted" style="margin:2px 0 10px">Персонаж перестаёт «оставаться в образе» и просто выполняет задачу: написать пост, разобрать код, перевести текст. Нужно потому, что в обычном режиме прямо перед вашей репликой стоит напоминание держать роль — и прикладная просьба ему проигрывает, тем сильнее, чем длиннее чат. Для одного сообщения включать тумблер не нужно: напишите <code>((текст))</code> или <code>/ooc текст</code>.</p>
 
