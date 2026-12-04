@@ -347,7 +347,7 @@ def _merge_params(params: Optional[GenerationParams]) -> dict:
             if key in ("model", "disable_safety", "web_access", "send_avatars",
                        "reasoning_effort", "file_reasoning", "context_tokens",
                        "knowledge_chars", "files_window", "safety_preset", "safety_overrides",
-                       "image_tool", "studio", "studio_veo_seconds"):
+                       "image_tool", "studio", "studio_veo_seconds", "canvas_id", "doc_tools"):
                 continue
             merged[key] = value
     return merged
@@ -1103,10 +1103,11 @@ async def _stream_once(
     msgs = cache_friendly_messages(messages)
     said = False      # в ответе уже есть текст
     ran = False       # инструмент уже работал (картинка оплачена)
-    for rnd in range(chat_tools.MAX_ROUNDS + 1):
+    max_rounds = tc.max_rounds if tc is not None else chat_tools.MAX_ROUNDS
+    for rnd in range(max_rounds + 1):
         captured: list = []
         round_text: list = []
-        tools = tc.specs() if tc is not None and rnd < chat_tools.MAX_ROUNDS else None
+        tools = tc.specs() if tc is not None and rnd < max_rounds else None
         first = True
         try:
             async for token in _stream_attempt(msgs, params, connection, on_thought, kind, ref_mb, media,

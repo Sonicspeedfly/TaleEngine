@@ -240,7 +240,8 @@ async def synth(key: str, voice_id: str, text: str, model: str, settings: dict) 
                 detail = r.text[:300].replace(key, "…")
                 raise SpeechError(f"ElevenLabs ({r.status_code}): {detail}")
             audio.append(r.content)
-    return b"".join(audio)   # mp3 одного формата склеивается кадрами
+    # mp3 одного формата склеивается кадрами; громкость — ffmpeg loudnorm (тихий ElevenLabs).
+    return await voice.louder(b"".join(audio))
 
 
 def _speech_dir() -> str:

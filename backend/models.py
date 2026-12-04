@@ -687,6 +687,12 @@ class Canvas(Base):
     content: Mapped[str] = mapped_column(Text, default="")
     # История версий (снимки прошлого содержимого) — для отката (undo).
     history: Mapped[list] = mapped_column(JSON, default=list)
+    # Canvas Studio (2.40.0): тип документа (markdown | html_styled | report),
+    # версия (растёт с каждой правкой — модель и вкладки видят свежесть) и
+    # мета: {"template": …, "seen": текст, который модель видела в прошлом ходу}.
+    doc_type: Mapped[str | None] = mapped_column(String(20), nullable=True, default="markdown")
+    version: Mapped[int] = mapped_column(Integer, default=1)
+    meta: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(
         DateTime, server_default=func.now(), onupdate=func.now()

@@ -72,6 +72,7 @@ def build_chat_export(session, character, persona, messages, horae_entries, memb
     Ссылки «ответ на сообщение» переводим из id в ИНДЕКС внутри списка messages
     (idx), чтобы файл не зависел от id в БД и корректно переносился между базами.
     """
+    messages = [m for m in messages if m.role != "file"]   # плашки экспорта документа — не переписка
     id_to_idx = {m.id: i for i, m in enumerate(messages)}
     char_id = character.id if character is not None else None
 

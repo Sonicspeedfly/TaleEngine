@@ -343,6 +343,8 @@ async def build_group_messages(
     authors = await messenger.author_labels(db, session)
     lines = []
     for m in msgs:
+        if m.role == "file":
+            continue   # плашка экспорта документа — не реплика
         if m.role == "user":
             # Реплики пользователя очищаем от режиссёрских команд (+Имя/-Имя) —
             # модель их не должна видеть как часть роль-плея (в чате они остаются).

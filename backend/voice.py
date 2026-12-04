@@ -127,6 +127,40 @@ async def list_remote(cfg: dict) -> list[dict]:
             for v in r.json().get("voices") or []]
 
 
+# Громкость (2.40.0): ElevenLabs отдаёт тихий звук — всё, что он озвучил,
+# нормализуем ffmpeg'ом (EBU R128 loudnorm) к громкости уровня стримингов:
+# -14 LUFS, пики не выше -1 dBTP. Нет ffmpeg или сбой — исходный файл.
+LOUD_I, LOUD_TP, LOUD_LRA = -14, -1.0, 11
+
+
+async def louder(mp3: bytes) -> bytes:
+    import asyncio
+    import shutil
+
+    ff = shutil.which("ffmpeg")
+    if not ff or not mp3:
+        return mp3
+    proc = await asyncio.create_subprocess_exec(
+        ff, "-hide_banner", "-loglevel", "error", "-i", "pipe:0",
+        "-af", f"loudnorm=I={LOUD_I}:TP={LOUD_TP}:LRA={LOUD_LRA}", "-ar", "44100",
+        "-c:a", "libmp3lame", "-b:a", "128k", "-f", "mp3", "pipe:1",
+        stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+    try:
+        out, err = await asyncio.wait_for(proc.communicate(mp3), 120)
+    except asyncio.TimeoutError:
+        proc.kill()
+        log.info("Громкость озвучки: ffmpeg не уложился — отдаю исходный звук")
+        return mp3   # оплаченная озвучка не теряется
+    except BaseException:
+        if proc.returncode is None:
+            proc.kill()
+        raise
+    if proc.returncode != 0 or not out:
+        log.info("Громкость озвучки не поднялась: %s", (err or b"").decode(errors="replace")[-300:])
+        return mp3
+    return out
+
+
 def tool_spec(voices: list[dict], model: str = DEFAULT_MODEL) -> dict:
     roster = "; ".join(f"«{v.get('name') or v['voice_id']}» — {v.get('description') or 'без описания'}"
                        for v in voices[:30]) or "голоса не настроены — передай voice_id"
@@ -177,7 +211,7 @@ async def speak(tc, args: dict, cfg: dict) -> dict:
         raise media_vault.VaultError(f"ElevenLabs ({r.status_code}): {r.text[:300]}")
     tmp = os.path.join(media_vault.media_dir(), "tmp", f"tts-{uuid.uuid4().hex[:10]}.mp3")
     with open(tmp, "wb") as fh:
-        fh.write(r.content)
+        fh.write(await louder(r.content))
     name = studio._safe(args.get("name") or (voice.get("name") if voice else "Озвучка"), ".mp3")
     out = await studio.save_output(tc, tmp, name, "audio", "audio/mpeg")
     return {"result": {"ok": True, "voice": voice.get("name") if voice else voice_id, "model": body["model_id"],

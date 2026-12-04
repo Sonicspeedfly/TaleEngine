@@ -221,7 +221,13 @@ createApp({
       // кнопке отправки разойтись с реальным действием.
       composerMode: "text",
       canvasGenerating: false,          // идёт генерация документа в Канвас
-      canvasView: "edit",               // 'edit' (редактор) | 'preview' (просмотр результата)
+      canvasView: "edit",               // 'edit' (исходник) | 'rich' (визуальный редактор) | 'preview' (просмотр)
+      // Canvas Studio (2.40.0)
+      canvasDocs: [],                   // документы этого чата (переключатель в шапке)
+      canvasWidth: (() => { try { return +localStorage.getItem("te.canvasWidth") || 0; } catch (_) { return 0; } })(),
+      canvasFull: false,                // во весь экран
+      canvasStale: false,               // модель обновила документ, пока человек правил
+      canvasExporting: "",              // формат, который сейчас готовится
       copied: false,                    // флаг «код скопирован» для кнопки тулбара
       streaming: false,
       currentReply: "",
@@ -307,6 +313,7 @@ createApp({
         send_avatars: false,
         web_access: false,
         image_tool: true,       // 2.34.0: модель сама рисует/правит картинки по ходу чата
+        doc_tools: "auto",      // 2.40.0: инструменты документов Canvas (auto | on | off)
         studio: false,          // 2.36.0: Veo Studio — ролики Veo, музыка Lyria, монтаж ffmpeg
         studio_veo_seconds: 24, // бюджет секунд Veo на один ответ
         assistant_mode: false,  // весь чат без отыгрыша (разовый аналог — ((…)) или /ooc)
@@ -815,7 +822,7 @@ createApp({
               "Europe/Kyiv", "Europe/Minsk", "Asia/Almaty", "Asia/Tashkent"];
     },
     lastAssistantId() {
-      const a = [...this.messages].reverse().find((m) => m.role === "assistant");
+      const a = [...this.messages].reverse().find((m) => m.role === "assistant" && m.address !== "file");
       return a ? a.id : null;
     },
     chatBgStyle() {
@@ -1799,8 +1806,11 @@ createApp({
       const a = document.createElement("a");
       a.href = url;
       a.download = filename;
+      a.style.display = "none";
+      document.body.appendChild(a);
       a.click();
-      URL.revokeObjectURL(url);
+      // Сразу отозванная ссылка теряет имя файла (Chrome сохранял «download») — отзываем позже.
+      setTimeout(() => { URL.revokeObjectURL(url); a.remove(); }, 4000);
     },
 
     // ---------- Канвас (просмотрщик/редактор сгенерированных документов и кода) ----------
@@ -1887,27 +1897,342 @@ createApp({
       } catch (e) { /* буфер недоступен (нет https) — молча игнорируем */ }
     },
     // Открыть существующий Канвас по id (клик по плашке документа в чате).
-    async openCanvas(canvasId) {
+    async openCanvas(canvasId, opts = {}) {
       if (!canvasId) return;
       try {
         this.canvas = await this.api("/canvas/" + canvasId);
         this.canvasInstruction = "";
+        this.canvasStale = false;
         this.clearSel();
         // Автоматически показываем РЕЗУЛЬТАТ: предпросмотр для веб-кода и документов,
         // редактор — для прочего кода.
         this.canvasView = (this.canvasIsWeb || this.canvas.kind === "document") ? "preview" : "edit";
         this.canvasOpen = true;
-        this.mobilePane = "canvas";
+        // Документ, открытый моделью по ходу ответа, не уводит телефон из чата:
+        // там он ждёт за кнопкой 📋 в шапке.
+        if (opts.focus !== false) this.mobilePane = "canvas";
+        this.loadCanvasDocs();
       } catch (e) { this.showToast("Не удалось открыть канвас: " + e.message); }
     },
-    async saveCanvas() {
+    async saveCanvas(force = false) {
       if (!this.canvas || !this.canvas.id) return;
       try {
-        await this.api("/canvas/" + this.canvas.id, {
-          method: "PATCH",
-          body: JSON.stringify({ title: this.canvas.title, kind: this.canvas.kind, content: this.canvas.content }),
+        const body = { title: this.canvas.title, kind: this.canvas.kind, content: this.canvas.content };
+        if (this.canvas.template) body.template = this.canvas.template;
+        // base_version: сервер не даст затереть версию, которую эта вкладка не видела (правку модели).
+        if (!force && this.canvas.version) body.base_version = this.canvas.version;
+        if (force) body.keep_previous = true;
+        const r = await this.api("/canvas/" + this.canvas.id, { method: "PATCH", body: JSON.stringify(body) });
+        if (r && this.canvas && r.id === this.canvas.id) {
+          this.canvas.version = r.version;
+          this.canvas.can_undo = r.can_undo;
+        }
+      } catch (e) {
+        if (e && e.status === 409) this.canvasStale = true;   // модель успела поменять документ
+      }
+    },
+    // Баннер «модель обновила документ»: взять новую версию (свои несохранённые
+    // правки — в историю нельзя, поэтому спрашиваем) или оставить свою поверх.
+    async takeModelCanvas() {
+      this._richDirty = false;
+      await this.refreshCanvas();
+    },
+    async keepMyCanvas() {
+      this.flushRich();
+      await this.saveCanvas(true);   // поверх: прежняя версия уходит в историю (↩)
+      this.canvasStale = false;
+    },
+    // ---------- Canvas Studio (2.40.0) ----------
+    // «Плашка документа» (ответ-Канвас, плашка экспорта) — без свайпов и правки;
+    // обычный ответ модели, который правил документ (address "doc"), — как все ответы.
+    isCardMsg(m) {
+      return !!(m && m.canvas_id) && m.address !== "doc";
+    },
+    // Параметры хода: открытый документ уходит модели снимком (с правками человека).
+    turnParams() {
+      const doc = this.canvasOpen && this.canvas && this.canvas.kind === "document" ? this.canvas.id : null;
+      return { ...this.params, canvas_id: doc };
+    },
+    async loadCanvasDocs() {
+      if (!this.sessionId) { this.canvasDocs = []; return; }
+      try {
+        const rows = await this.api("/canvas?session_id=" + this.sessionId);
+        this.canvasDocs = rows.map((d) => ({ id: d.id, title: d.title, kind: d.kind }));
+      } catch (_) { /* список — удобство, не повод для ошибки */ }
+    },
+    async switchCanvasDoc(v) {
+      if (v === "new") {
+        const title = await this.askPrompt("Название нового документа", { placeholder: "Например: Отчёт о походе" });
+        if (!title || !title.trim()) { this.$forceUpdate(); return; }
+        try {
+          this.flushRich(); await this.saveCanvas();
+          const c = await this.api("/canvas", { method: "POST", body: JSON.stringify({
+            session_id: this.sessionId, title: title.trim(), kind: "document", doc_type: "html_styled", template: "minimal" }) });
+          await this.openCanvas(c.id);
+        } catch (e) { this.showToast("Не удалось создать документ: " + e.message); }
+        return;
+      }
+      if (+v && (!this.canvas || +v !== this.canvas.id)) {
+        this.flushRich(); await this.saveCanvas();
+        await this.openCanvas(+v);
+      }
+    },
+    _canvasEditing() {
+      const a = document.activeElement;
+      return !!a && (a === this.$refs.canvasEditor || a === this._richEl);
+    },
+    async refreshCanvas() {
+      if (!this.canvas || !this.canvas.id) return;
+      try {
+        const c = await this.api("/canvas/" + this.canvas.id);
+        this.canvas = c;
+        this.canvasStale = false;
+        if (this.canvasView === "rich") this.$nextTick(() => this.fillRich());
+      } catch (_) {}
+    },
+    async _onCanvasEvent(ev) {
+      if (ev.session_id !== this.sessionId) return;
+      if (ev.action === "export") { await this.loadMessages(); return; }   // плашка «📥 файл» в ленте
+      this.loadCanvasDocs();
+      if (this.canvasOpen && this.canvas && this.canvas.id === ev.canvas_id) {
+        if ((ev.version || 0) <= (this.canvas.version || 0)) return;
+        if (this._canvasEditing()) { this.canvasStale = true; return; }   // не рвём правку человека
+        await this.refreshCanvas();
+      } else if (ev.action === "open" || !this.canvasOpen) {
+        if (this.canvasOpen && this._canvasEditing()) {
+          this.showToast("Модель открыла документ «" + (ev.title || "") + "» — он в списке документов");
+          return;
+        }
+        if (this.canvasOpen && this.canvas) { this.flushRich(); await this.saveCanvas(); }
+        await this.openCanvas(ev.canvas_id, { focus: false });
+      }
+    },
+    canvasPaneStyle() {
+      if (this.canvasFull || !this.canvasWidth || window.innerWidth < 768) return null;
+      const w = Math.max(340, Math.min(this.canvasWidth, window.innerWidth - 360));
+      return { flex: "0 0 " + w + "px" };
+    },
+    startCanvasResize(e) {
+      const grid = e.currentTarget.parentElement;
+      if (!grid) return;
+      e.preventDefault();
+      const rect = grid.getBoundingClientRect();
+      const move = (ev) => {
+        this.canvasWidth = Math.round(Math.max(340, Math.min(rect.right - ev.clientX, rect.width - 360)));
+      };
+      const up = () => {
+        window.removeEventListener("pointermove", move);
+        window.removeEventListener("pointerup", up);
+        document.body.classList.remove("canvas-resizing");
+        try { localStorage.setItem("te.canvasWidth", String(this.canvasWidth)); } catch (_) {}
+      };
+      window.addEventListener("pointermove", move);
+      window.addEventListener("pointerup", up);
+      document.body.classList.add("canvas-resizing");
+    },
+    nudgeCanvas(delta) {
+      const pane = document.querySelector(".canvas-pane");
+      const cur = this.canvasWidth || (pane ? pane.getBoundingClientRect().width : 600);
+      this.canvasWidth = Math.round(Math.max(340, Math.min(cur + delta, window.innerWidth - 360)));
+      try { localStorage.setItem("te.canvasWidth", String(this.canvasWidth)); } catch (_) {}
+    },
+    // Документ → HTML предпросмотра: Markdown, затем фигуры-иллюстрации
+    // (![подпись](/api/media/v/<id> "canvas-visual 16:9 стиль")) и разрывы страниц.
+    renderDoc(content) {
+      // Кэш: шаблон перерисовывается часто (стрим ответа), а документ — тот же.
+      const key = (content || "") + "\u0000" + this._authQuery();
+      if (this._docCache && this._docCache.key === key) return this._docCache.html;
+      const html = this._renderDoc(content);
+      this._docCache = { key, html };
+      return html;
+    },
+    _renderDoc(content) {
+      const PB = "\u2063PB\u2063";
+      // [ \t]*, не \s*: \s съедал пустые строки вокруг и склеивал разрыв с абзацем.
+      const src = (content || "").replace(/^[ \t]*<!--\s*pagebreak\s*-->[ \t]*$/gm, "\n" + PB + "\n");
+      const box = document.createElement("div");
+      box.innerHTML = DOMPurify.sanitize(md.render(src), { ADD_DATA_URI_TAGS: ["img"] });
+      box.querySelectorAll("p").forEach((p) => {
+        if (p.textContent.trim() !== PB) return;
+        const d = document.createElement("div");
+        d.className = "page-break";
+        d.title = "Разрыв страницы";
+        p.replaceWith(d);
+      });
+      box.querySelectorAll("img").forEach((img) => {
+        const raw = img.getAttribute("src") || "";
+        const m = raw.match(/^\/api\/media\/v\/([A-Za-z0-9]{8,32})/);
+        if (m) { img.setAttribute("data-src", "/api/media/v/" + m[1]); img.setAttribute("src", this.vaultMediaUrl(m[1])); }
+        img.setAttribute("loading", "lazy");
+        const t = (img.getAttribute("title") || "").split(/\s+/);
+        if (t[0] !== "canvas-visual") return;
+        const ar = t.find((x) => /^\d+:\d+$/.test(x)) || "16:9";
+        const st = t.find((x) => /^[a-z_]+$/.test(x) && x !== "canvas-visual") || "";
+        const fig = document.createElement("figure");
+        fig.className = "canvas-visual ar-" + ar.replace(":", "-") + (st ? " st-" + st : "");
+        fig.setAttribute("data-ar", ar);
+        fig.setAttribute("data-st", st);
+        img.removeAttribute("title");
+        const parent = img.parentElement;
+        const alone = parent && parent.tagName === "P" && parent.childNodes.length === 1;
+        const clone = img.cloneNode();
+        fig.appendChild(clone);
+        if (img.alt) { const cap = document.createElement("figcaption"); cap.textContent = img.alt; fig.appendChild(cap); }
+        if (alone) parent.replaceWith(fig); else img.replaceWith(fig);
+      });
+      return box.innerHTML;
+    },
+    // Визуальный редактор → Markdown (обратный путь renderDoc).
+    htmlToMd(root) {
+      const inl = (node) => {
+        let out = "";
+        node.childNodes.forEach((n) => {
+          if (n.nodeType === 3) { out += n.nodeValue.replace(/\s+/g, " "); return; }
+          if (n.nodeType !== 1) return;
+          const t = n.tagName;
+          const inner = inl(n);
+          if (t === "STRONG" || t === "B") out += inner.trim() ? "**" + inner.trim() + "**" : inner;
+          else if (t === "EM" || t === "I") out += inner.trim() ? "*" + inner.trim() + "*" : inner;
+          else if (t === "DEL" || t === "S" || t === "STRIKE") out += inner.trim() ? "~~" + inner.trim() + "~~" : inner;
+          else if (t === "CODE") out += "`" + n.textContent + "`";
+          else if (t === "A") out += "[" + inner + "](" + (n.getAttribute("href") || "") + ")";
+          else if (t === "BR") out += "\n";
+          else if (t === "IMG") out += "![" + (n.alt || "") + "](" + (n.getAttribute("data-src") || n.getAttribute("src") || "") + ")";
+          else out += inner;
         });
-      } catch (e) {}
+        return out;
+      };
+      const list = (el, depth) => {
+        const lines = [];
+        let k = 1;
+        for (const li of el.children) {
+          if (li.tagName !== "LI") continue;
+          const subs = [];
+          const own = document.createElement("div");
+          li.childNodes.forEach((c) => {
+            if (c.nodeType === 1 && (c.tagName === "UL" || c.tagName === "OL")) subs.push(c);
+            else own.appendChild(c.cloneNode(true));
+          });
+          lines.push("  ".repeat(depth) + (el.tagName === "OL" ? (k++) + "." : "-") + " " + inl(own).trim());
+          subs.forEach((sub) => lines.push(list(sub, depth + 1)));
+        }
+        return lines.join("\n");
+      };
+      const cells = (tr) => [...tr.children].map((c) => inl(c).trim().replace(/\|/g, "\\|"));
+      const blocks = [];
+      const walk = (el) => {
+        el.childNodes.forEach((n) => {
+          if (n.nodeType === 3) { if (n.nodeValue.trim()) blocks.push(n.nodeValue.trim()); return; }
+          if (n.nodeType !== 1) return;
+          const t = n.tagName;
+          if (/^H[1-6]$/.test(t)) { const h = inl(n).trim(); if (h) blocks.push("#".repeat(+t[1]) + " " + h); }
+          else if (t === "P") { const p = inl(n).trim(); if (p) blocks.push(p); }
+          else if (t === "UL" || t === "OL") blocks.push(list(n, 0));
+          else if (t === "BLOCKQUOTE") blocks.push(this.htmlToMd(n).trim().split("\n").map((l) => "> " + l).join("\n"));
+          else if (t === "PRE") {
+            const code = n.querySelector("code");
+            const lang = code && (code.className.match(/language-([\w+-]+)/) || [])[1];
+            blocks.push("```" + (lang || "") + "\n" + n.textContent.replace(/\n$/, "") + "\n```");
+          }
+          else if (t === "HR") blocks.push("---");
+          else if (t === "FIGURE") {
+            const img = n.querySelector("img");
+            if (!img) return;
+            const cap = n.querySelector("figcaption");
+            const srcU = img.getAttribute("data-src") || img.getAttribute("src") || "";
+            const text = ((cap ? cap.textContent : img.alt) || "").trim().replace(/[\[\]]/g, "");
+            const ar = n.getAttribute("data-ar");
+            blocks.push(ar ? "![" + text + "](" + srcU + ' "canvas-visual ' + ar + " " + (n.getAttribute("data-st") || "infographic") + '")'
+              : "![" + text + "](" + srcU + ")");
+          } else if (t === "TABLE") {
+            const rows = [...n.querySelectorAll("tr")];
+            if (!rows.length) return;
+            const head = cells(rows[0]);
+            // Выравнивание колонок — из стиля ячеек заголовка (иначе «---:» терялось при правке).
+            const sep = [...rows[0].children].map((c) => {
+              const a = (c.style && c.style.textAlign) || c.getAttribute("align") || "";
+              return a === "right" ? "---:" : a === "center" ? ":---:" : "---";
+            });
+            const lines = ["| " + head.join(" | ") + " |", "|" + sep.join("|") + "|"];
+            rows.slice(1).forEach((r) => lines.push("| " + cells(r).join(" | ") + " |"));
+            blocks.push(lines.join("\n"));
+          } else if (n.classList && n.classList.contains("page-break")) blocks.push("<!-- pagebreak -->");
+          else if (t === "DIV" || t === "SECTION" || t === "ARTICLE") walk(n);
+          else { const x = inl(n).trim(); if (x) blocks.push(x); }
+        });
+      };
+      walk(root);
+      // Служебный знак разрыва не должен попасть в документ ни при каком раскладе.
+      return blocks.join("\n\n").replace(/[ \t]*\u2063PB\u2063[ \t]*/g, "\n\n<!-- pagebreak -->\n\n")
+        .replace(/\n{3,}/g, "\n\n") + "\n";
+    },
+    // Ссылка-функция на визуальный редактор: новый элемент (панель смонтирована
+    // заново — другой документ, телефон, повторное открытие) сразу получает текст.
+    // Иначе редактор открывался пустым, и первое нажатие стирало документ.
+    richRef(el) {
+      if (el === this._richEl) return;
+      this._richEl = el || null;
+      if (el) this.fillRich();
+    },
+    fillRich() {
+      const el = this._richEl;
+      if (el && this.canvas) el.innerHTML = this.renderDoc(this.canvas.content);
+      this._richDirty = false;
+    },
+    onRichInput() {
+      if (!this._richEl || !this.canvas) return;
+      this._richDirty = true;
+      clearTimeout(this._richTimer);
+      this._richTimer = setTimeout(() => this.flushRich(), 500);
+    },
+    flushRich() {
+      clearTimeout(this._richTimer);
+      const el = this._richEl;
+      if (!this._richDirty || !el || !this.canvas) return;
+      this.canvas.content = this.htmlToMd(el);
+      this._richDirty = false;
+    },
+    onRichBlur() { this.flushRich(); this.saveCanvas(); },
+    onRichPaste(e) {
+      // Вставка — простым текстом: чужие стили из Word/сайтов не ломают документ.
+      const text = e.clipboardData && e.clipboardData.getData("text/plain");
+      if (text == null) return;
+      e.preventDefault();
+      document.execCommand("insertText", false, text);
+    },
+    richCmd(cmd, arg) {
+      const el = this._richEl;
+      if (!el) return;
+      el.focus();
+      document.execCommand(cmd, false, arg);
+      this.onRichInput();
+    },
+    setCanvasView(v) {
+      if (this.canvasView === "rich" && v !== "rich") { this.flushRich(); this.saveCanvas(); }
+      this.canvasView = v;
+      if (v === "rich") this.$nextTick(() => {
+        this.fillRich();
+        try { document.execCommand("defaultParagraphSeparator", false, "p"); } catch (_) {}
+      });
+    },
+    async copyCanvasDoc() {
+      if (!this.canvas) return;
+      this.flushRich();
+      const mdText = this.canvas.content || "";
+      try {
+        if (window.ClipboardItem && this.canvas.kind === "document") {
+          // Картинки — без токена входа в адресе (буфер обмена уходит в чужие программы).
+          const htmlText = '<article class="doc-page">' + this.renderDoc(mdText)
+            .replace(/src="[^"]*" data-src="([^"]*)"/g, 'src="$1"').replace(/data-src="([^"]*)"\s*/g, "") + "</article>";
+          await navigator.clipboard.write([new ClipboardItem({
+            "text/html": new Blob([htmlText], { type: "text/html" }),
+            "text/plain": new Blob([mdText], { type: "text/plain" }) })]);
+        } else {
+          await navigator.clipboard.writeText(mdText);
+        }
+        this.copied = true;
+        setTimeout(() => { this.copied = false; }, 1500);
+      } catch (_) { this.showToast("Буфер обмена недоступен"); }
     },
     // Запоминаем выделение в редакторе — для точечной правки фрагмента.
     captureSel(e) {
@@ -1982,16 +2307,27 @@ createApp({
       } catch (e) {}
     },
     async exportCanvas(fmt) {
-      if (!this.canvas) return;
+      if (!this.canvas || this.canvasExporting) return;
+      this.canvasExporting = fmt;
+      this.flushRich();
       await this.saveCanvas();
-      const res = await fetch("/api/canvas/" + this.canvas.id + "/export?fmt=" + fmt, { headers: this.authHeaders() });
-      if (!res.ok) { this.showToast("Экспорт не удался (код " + res.status + ")"); return; }
-      const blob = await res.blob();
-      const name = (this.canvas.title || "document").replace(/[^\wа-яёА-ЯЁ\-. ]+/gi, "_").trim() || "document";
-      this.downloadBlob(blob, name + "." + fmt);
+      try {
+        // badge=true — файл ещё и плашкой в ленте чата (2.40.0).
+        const res = await fetch("/api/canvas/" + this.canvas.id + "/export/" + fmt + "?badge=true",
+          { headers: this.authHeaders() });
+        if (!res.ok) { this.showToast("Экспорт не удался (код " + res.status + ")"); return; }
+        const blob = await res.blob();
+        const name = (this.canvas.title || "document").replace(/[^\wа-яёА-ЯЁ\-. ]+/gi, "_").trim() || "document";
+        this.downloadBlob(blob, name + "." + fmt);
+      } catch (e) {
+        this.showToast("Экспорт не удался: " + e.message);
+      } finally {
+        this.canvasExporting = "";
+      }
     },
     closeCanvas() {
-      this.saveCanvas(); this.canvasOpen = false; this.mobilePane = "chat";
+      this.flushRich();
+      this.saveCanvas(); this.canvasOpen = false; this.mobilePane = "chat"; this.canvasFull = false;
       // Закрыли документ, оставшись в режиме «Работа», — и режим тут же снова
       // становился ложью: подсвечен, а раскладки 42/58 нет, потому что нет
       // .with-canvas. Из режима выходим вместе с документом.
@@ -3197,6 +3533,7 @@ createApp({
         return;
       }
       if (ev.type === "turn_done") this._onTurnDone(ev);
+      if (ev.type === "canvas") this._onCanvasEvent(ev);
       if (ev.type === "draft") this._onDraftEvent(ev);
       if (ev.type === "dm") this._onDmEvent(ev);
       if (ev.type === "dm_read") {
@@ -4787,7 +5124,7 @@ createApp({
       this.messages.push({ id: "tmp:" + clientId, role: "user", content, attachments: [], swipes: [content],
         active_swipe: 0, created_at: new Date().toISOString(),
         author: this.currentUserObj ? { id: this.currentUserObj.id, name: this.currentUserObj.username } : null });
-      this._wsSend({ type: "user_message", content, params: this.params, client_id: clientId, side: true,
+      this._wsSend({ type: "user_message", content, params: this.turnParams(), client_id: clientId, side: true,
         reply_to_message_id: this.replyToId || null,
         address: this.sendAddress === "auto" ? null : this.sendAddress });
       this.input = "";
@@ -4869,11 +5206,22 @@ createApp({
           this.canvasGenerate(content, atts);
           return;
         }
-        if (this._isEditIntent(content)) {
+        // Документ (2.40.0) правит модель чата инструментами canvas_* — точечно
+        // по разделам, с иллюстрациями; правка целиком (canvas_edit) — для кода
+        // и когда инструменты документов выключены.
+        const viaTools = this.canvas.kind === "document" && (this.params.doc_tools || "auto") !== "off"
+          && !this.currentIsGroup && !this.params.web_access;
+        if (this._isEditIntent(content) && !viaTools) {
           this.input = ""; this.resetComposerHeight();
           this.editOpenCanvas(content);
           return;
         }
+      }
+      if (this.canvasOpen && this.canvas && this.canvas.id) {
+        this.flushRich();
+        await this.saveCanvas();   // модель видит документ таким, каким его видит человек
+        // Пока сохраняли, человек мог уйти в другой чат или ход уже пошёл (двойная отправка).
+        if (!this.connected || this.streaming || this.switchingChat || this.sessionId !== sid) return;
       }
       this.chatError = "";
       // Граница хода для «дописать»: всё, что сервер сохранит после неё, —
@@ -4934,7 +5282,7 @@ createApp({
         }
         const fd = new FormData();
         fd.append("payload", JSON.stringify({
-          content, attachments: metas, params: this.params, reply_to_message_id: replyTo, ...draftInfo,
+          content, attachments: metas, params: this.turnParams(), reply_to_message_id: replyTo, ...draftInfo,
           address: addr,
         }));
         // Файлы из очереди убираем, но держим под рукой: на 409 («в чате уже
@@ -4949,7 +5297,7 @@ createApp({
         // Вложения (особенно аудио/видео) не влезают в WebSocket-кадр (~16 МБ) —
         // отправляем ход по HTTP с ПРОГРЕССОМ загрузки, ответ слушаем по SSE.
         this._postWithProgress("/sessions/" + sid + "/send", {
-          content, attachments, params: this.params, reply_to_message_id: replyTo, ...draftInfo,
+          content, attachments, params: this.turnParams(), reply_to_message_id: replyTo, ...draftInfo,
           address: addr,
         })
           .then((r) => { this._draftSendSettled(pend, !!(r && (r.job_id || r.posted)), sid); this._onHttpTurnStarted(sid, clientId, r); })
@@ -4957,7 +5305,7 @@ createApp({
       } else {
         this._wsSend({
           type: "user_message", content,
-          attachments, params: this.params,
+          attachments, params: this.turnParams(),
           reply_to_message_id: replyTo,
           client_id: clientId, ...draftInfo,
           address: addr,
@@ -9176,7 +9524,7 @@ createApp({
         <div v-if="sessionId && loadingOlder" class="load-older">⏳ Загружаю ранние сообщения…</div>
         <div v-else-if="sessionId && messages.length >= msgPageSize && noMoreMessages" class="load-older muted">— начало чата —</div>
 
-        <div v-for="m in messages" :key="m.id" :class="['msg', m.role, { other: isOtherHuman(m) }]" :data-mid="m.id">
+        <div v-for="m in messages" :key="m.id" :class="['msg', m.role === 'file' ? 'assistant msg-file' : m.role, { other: isOtherHuman(m) }]" :data-mid="m.id">
           <!-- Аватарка: персонаж/участник группы у ответа, персона/профиль у пользователя -->
           <div v-if="m.role === 'user' || m.role === 'assistant'" class="msg-ava"
                :title="m.role === 'assistant' ? (m.speaker_name || (selectedCharacter && selectedCharacter.name) || '') : ''">
@@ -9296,7 +9644,7 @@ createApp({
           <!-- Строка Horae: сводка данных ответа, по нажатию — редактор меты.
                Только у настоящих ответов ИИ: у оптимистичной «tmp» и плашки
                Канваса данных нет и быть не может. -->
-          <horae-msg v-if="m.role === 'assistant' && !m.canvas_id && typeof m.id === 'number'"
+          <horae-msg v-if="m.role === 'assistant' && !isCardMsg(m) && typeof m.id === 'number'"
                      :message="m" :session-id="sessionId" @changed="onHoraeMsgChanged"></horae-msg>
 
           <div class="msg-meta">
@@ -9307,7 +9655,7 @@ createApp({
                  строки, где кнопки переезжали между рядами от длины имени модели. -->
             <span class="msg-info">
               <!-- свайпы только у ассистента и если их больше одного / это последний ответ -->
-              <span v-if="m.role === 'assistant' && !m.canvas_id" class="swipes">
+              <span v-if="m.role === 'assistant' && !isCardMsg(m)" class="swipes">
                 <button class="btn-icon" @click="swipe(m, -1)" :disabled="m.active_swipe === 0"
                         aria-label="Предыдущий вариант ответа">◀</button>
                 {{ m.active_swipe + 1 }}/{{ (m.swipes || [m.content]).length }}
@@ -9343,13 +9691,13 @@ createApp({
                    ~300px) раскрытие выталкивало за край и «Удалить», и сам «✕»,
                    по которому только что нажали. Теперь главные и переключатель
                    не двигаются никогда, а за край уходят только вторичные. -->
-              <button v-if="!m.canvas_id" class="btn-icon" @click="copyMessage(m)" title="Скопировать текст" aria-label="Скопировать текст">📋</button>
-              <button v-if="!m.canvas_id" class="btn-icon" @click="startEdit(m)" title="Редактировать" aria-label="Редактировать">✎</button>
-              <button v-if="!m.canvas_id && m.role === 'assistant' && m.id === lastAssistantId" class="btn-icon"
+              <button v-if="!isCardMsg(m)" class="btn-icon" @click="copyMessage(m)" title="Скопировать текст" aria-label="Скопировать текст">📋</button>
+              <button v-if="!isCardMsg(m)" class="btn-icon" @click="startEdit(m)" title="Редактировать" aria-label="Редактировать">✎</button>
+              <button v-if="!isCardMsg(m) && m.role === 'assistant' && m.id === lastAssistantId" class="btn-icon"
                       @click="regenerate" title="Перегенерировать" aria-label="Перегенерировать">↻</button>
               <!-- 2.39.0: озвучить реплику голосом персонажа (ElevenLabs). Уже
                    озвученная играет сразу — повторно в ElevenLabs не уходит. -->
-              <button v-if="!m.canvas_id && m.role === 'assistant' && typeof m.id === 'number'"
+              <button v-if="!isCardMsg(m) && m.role === 'assistant' && typeof m.id === 'number'"
                       :class="['btn-icon', 'msg-speak', ttsBusy[m.id] ? 'is-busy' : '']" @click="speakMessage(m)"
                       :aria-busy="ttsBusy[m.id] ? 'true' : null"
                       :title="ttsBusy[m.id] ? 'Озвучиваю…' : (ttsOf(m) ? 'Слушать озвучку' : 'Озвучить голосом персонажа')"
@@ -9361,7 +9709,7 @@ createApp({
                    элементами: у пары aria-expanded навсегда застывал в «false», и
                    о раскрытом состоянии скринридер не узнавал ничем. Кнопки нет,
                    когда прятать нечего (плашка документа без длинного текста). -->
-              <button v-if="compactActions && (!m.canvas_id || (m.content || '').length > 800)"
+              <button v-if="compactActions && (!isCardMsg(m) || (m.content || '').length > 800)"
                       class="btn-icon msg-more" :class="msgMenu === m.id ? 'on' : ''"
                       @click="toggleMsgMenu(m, $event)"
                       :aria-expanded="msgMenu === m.id ? 'true' : 'false'"
@@ -9373,13 +9721,13 @@ createApp({
               <template v-if="!compactActions || msgMenu === m.id">
                 <!-- Тонкий разделитель: главные действия | остальные (2.30.8). -->
                 <span v-if="!compactActions" class="msg-sep" aria-hidden="true"></span>
-                <button v-if="!m.canvas_id" class="btn-icon" @click="msgMenu = null; replyTo(m)" title="Ответить на это сообщение" aria-label="Ответить на это сообщение">↩</button>
+                <button v-if="!isCardMsg(m)" class="btn-icon" @click="msgMenu = null; replyTo(m)" title="Ответить на это сообщение" aria-label="Ответить на это сообщение">↩</button>
                 <!-- У длинного ответа верх уезжает за экран, и вернуться к нему
                      прокруткой на глаз неудобно — даём точный прыжок. -->
                 <button v-if="(m.content || '').length > 800" class="btn-icon"
                         @click="msgMenu = null; scrollMessageStart(m.id)" title="К началу этого сообщения"
                         aria-label="К началу этого сообщения">⇞</button>
-                <template v-if="!m.canvas_id">
+                <template v-if="!isCardMsg(m)">
                   <button v-if="m.role === 'assistant' && m.id === lastAssistantId" class="btn-icon" @click="msgMenu = null; continueReply()" title="Продолжить" aria-label="Продолжить">⏩</button>
                   <button class="btn-icon" @click="msgMenu = null; artFromMessage(m)" title="Нарисовать по этому сообщению" aria-label="Нарисовать по этому сообщению">🎨</button>
                   <!-- Ветка от реплики: развилка сюжета перестаёт эмулироваться
@@ -9698,30 +10046,44 @@ createApp({
     </div>
 
     <!-- ===== Канвас: документ/код рядом с чатом (side-by-side, как в Gemini) ===== -->
-    <div class="canvas-pane" v-if="canvasOpen && canvas">
+    <!-- Разделитель (2.40.0): тянуть мышью/пальцем или ←/→ с клавиатуры; ширина запоминается. -->
+    <div v-if="canvasOpen && canvas && !canvasFull" class="canvas-split" role="separator" aria-orientation="vertical"
+         tabindex="0" aria-label="Ширина панели документа" title="Потяните, чтобы изменить ширину"
+         @pointerdown="startCanvasResize" @keydown.left.prevent="nudgeCanvas(40)" @keydown.right.prevent="nudgeCanvas(-40)"
+         @dblclick="canvasWidth = 0"></div>
+    <div class="canvas-pane" :class="{ 'canvas-full': canvasFull }" :style="canvasPaneStyle()" v-if="canvasOpen && canvas">
       <div class="canvas-head">
         <!-- На узком экране Канвас занимает весь экран, поэтому возврат должен быть
              явной подписанной кнопкой, а не иконкой: иконка «💬» рядом с полем
              названия читалась как «обсудить документ», а не «выйти отсюда». -->
-        <button class="btn canvas-back only-mobile" @click="mobilePane='chat'"
+        <button class="btn canvas-back only-mobile" @click="mobilePane='chat'; canvasFull = false"
                 aria-label="Назад к чату">← К чату</button>
-        <input v-model="canvas.title" class="canvas-title" @blur="saveCanvas" placeholder="Без названия" />
-        <select v-model="canvas.kind" @change="saveCanvas" class="canvas-kind" title="Тип канваса">
+        <!-- Документы чата: переключение и новый документ. -->
+        <select class="canvas-docsel" :value="canvas.id" @change="switchCanvasDoc($event.target.value)"
+                aria-label="Документ этого чата" title="Документы этого чата">
+          <option v-for="d in (canvasDocs.length ? canvasDocs : [canvas])" :key="d.id" :value="d.id">{{ d.kind === 'code' ? '💻' : '📄' }} {{ d.title }}</option>
+          <option value="new">＋ Новый документ…</option>
+        </select>
+        <input v-model="canvas.title" class="canvas-title" @blur="saveCanvas" placeholder="Без названия" aria-label="Название документа" />
+        <select v-if="canvas.kind==='document'" v-model="canvas.template" @change="saveCanvas" class="canvas-kind"
+                title="Оформление документа" aria-label="Оформление документа">
+          <option value="academic_report">🎓 Отчёт</option>
+          <option value="gdd">🎮 GDD</option>
+          <option value="clean_article">📰 Статья</option>
+          <option value="minimal">▫ Простой</option>
+        </select>
+        <select v-model="canvas.kind" @change="saveCanvas" class="canvas-kind" title="Тип канваса" aria-label="Тип канваса">
           <option value="document">📄 документ</option>
           <option value="code">💻 код</option>
         </select>
         <button class="btn-icon" @click="undoCanvas" :disabled="!canvas.can_undo || canvasBusy" title="Откатить к предыдущей версии" aria-label="Откатить к предыдущей версии">↩</button>
-        <button class="btn-icon" @click="exportCanvas('docx')" title="Экспорт в Word" aria-label="Экспорт в Word">📄</button>
-        <button class="btn-icon" @click="exportCanvas('pdf')" title="Экспорт в PDF" aria-label="Экспорт в PDF">📑</button>
+        <button class="btn-icon hide-narrow" @click="canvasFull = !canvasFull" :aria-pressed="canvasFull ? 'true' : 'false'"
+                :title="canvasFull ? 'Свернуть рядом с чатом' : 'Во весь экран'" :aria-label="canvasFull ? 'Свернуть рядом с чатом' : 'Во весь экран'">{{ canvasFull ? '🗗' : '⛶' }}</button>
         <button class="btn-icon" @click="closeCanvas" title="Закрыть канвас" aria-label="Закрыть канвас">✕</button>
       </div>
 
-      <!-- Единый тулбар: слева — контекстные действия (форматирование / копировать код),
-           справа — переключатель «Редактор / Просмотр» (для веб-кода — live-результат). -->
-      <!-- Переключатель «Редактор / Просмотр» — тоже вкладки, и тоже без ролей:
-           о включённом режиме говорил один класс active, то есть исключительно
-           цвет. Слева в той же полосе живут кнопки форматирования; вкладками
-           считаются только те два элемента, у которых стоит role="tab". -->
+      <!-- Тулбар: слева — форматирование (исходник / визуальный редактор), справа —
+           режимы и экспорт. Вкладками считаются только кнопки с role="tab". -->
       <div class="canvas-tabs" role="tablist" aria-label="Режим канваса">
         <template v-if="canvas.kind==='document' && canvasView==='edit'">
           <button class="canvas-fmt" @click="wrapSelection('**','**')" title="Жирный" aria-label="Жирный"><b>B</b></button>
@@ -9729,28 +10091,75 @@ createApp({
           <button class="canvas-fmt" @click="wrapSelection('## ','')" title="Заголовок" aria-label="Заголовок">H</button>
           <button class="canvas-fmt" @click="wrapSelection('\`','\`')" title="Моноширинный" aria-label="Моноширинный">&lt;/&gt;</button>
         </template>
+        <template v-if="canvas.kind==='document' && canvasView==='rich'">
+          <button class="canvas-fmt" @mousedown.prevent @click="richCmd('bold')" title="Жирный" aria-label="Жирный"><b>B</b></button>
+          <button class="canvas-fmt" @mousedown.prevent @click="richCmd('italic')" title="Курсив" aria-label="Курсив"><i>I</i></button>
+          <button class="canvas-fmt" @mousedown.prevent @click="richCmd('formatBlock', 'H2')" title="Заголовок раздела" aria-label="Заголовок раздела">H2</button>
+          <button class="canvas-fmt" @mousedown.prevent @click="richCmd('formatBlock', 'H3')" title="Подзаголовок" aria-label="Подзаголовок">H3</button>
+          <button class="canvas-fmt" @mousedown.prevent @click="richCmd('insertUnorderedList')" title="Список" aria-label="Маркированный список">•</button>
+          <button class="canvas-fmt" @mousedown.prevent @click="richCmd('insertOrderedList')" title="Нумерованный список" aria-label="Нумерованный список">1.</button>
+          <button class="canvas-fmt" @mousedown.prevent @click="richCmd('formatBlock', 'BLOCKQUOTE')" title="Цитата" aria-label="Цитата">❝</button>
+        </template>
         <button v-if="canvas.kind==='code'" class="canvas-fmt" @click="copyCanvas" :title="copied ? 'Скопировано' : 'Скопировать код'" :aria-label="copied ? 'Скопировано' : 'Скопировать код'">{{ copied ? '✓ Скопировано' : '⧉ Скопировать код' }}</button>
         <div style="flex:1"></div>
-        <button id="canvas-tab-edit" role="tab" aria-controls="canvas-body"
-                :aria-selected="canvasView==='edit' ? 'true' : 'false'"
-                :class="{ active: canvasView==='edit' }" @click="canvasView='edit'">✎ {{ canvas.kind==='code' ? 'Код' : 'Редактор' }}</button>
-        <button id="canvas-tab-preview" role="tab" aria-controls="canvas-body"
-                :aria-selected="canvasView==='preview' ? 'true' : 'false'"
-                :class="{ active: canvasView==='preview' }" @click="canvasView='preview'">{{ canvasIsWeb ? '▶ Превью' : '👁 Просмотр' }}</button>
+        <template v-if="canvas.kind==='document'">
+          <button id="canvas-tab-preview" role="tab" aria-controls="canvas-body"
+                  :aria-selected="canvasView==='preview' ? 'true' : 'false'"
+                  :class="{ active: canvasView==='preview' }" @click="setCanvasView('preview')">👁<span class="hide-narrow"> Предпросмотр</span></button>
+          <button id="canvas-tab-rich" role="tab" aria-controls="canvas-body"
+                  :aria-selected="canvasView==='rich' ? 'true' : 'false'"
+                  :class="{ active: canvasView==='rich' }" @click="setCanvasView('rich')">✏<span class="hide-narrow"> Редактор</span></button>
+          <button id="canvas-tab-edit" role="tab" aria-controls="canvas-body"
+                  :aria-selected="canvasView==='edit' ? 'true' : 'false'"
+                  :class="{ active: canvasView==='edit' }" @click="setCanvasView('edit')">⚙<span class="hide-narrow"> Код</span></button>
+        </template>
+        <template v-else>
+          <button id="canvas-tab-edit" role="tab" aria-controls="canvas-body"
+                  :aria-selected="canvasView==='edit' ? 'true' : 'false'"
+                  :class="{ active: canvasView==='edit' }" @click="canvasView='edit'">✎ Код</button>
+          <button id="canvas-tab-preview" role="tab" aria-controls="canvas-body"
+                  :aria-selected="canvasView==='preview' ? 'true' : 'false'"
+                  :class="{ active: canvasView==='preview' }" @click="canvasView='preview'">{{ canvasIsWeb ? '▶ Превью' : '👁 Просмотр' }}</button>
+        </template>
+      </div>
+      <!-- Экспорт (2.40.0): файл скачивается и появляется плашкой в ленте чата. -->
+      <div class="canvas-export" role="group" aria-label="Экспорт документа">
+        <button @click="exportCanvas('pdf')" :disabled="!!canvasExporting" :aria-busy="canvasExporting==='pdf' ? 'true' : null"
+                title="PDF A4 с колонтитулами и номерами страниц">{{ canvasExporting==='pdf' ? '⏳' : '📥' }} PDF</button>
+        <button @click="exportCanvas('docx')" :disabled="!!canvasExporting" :aria-busy="canvasExporting==='docx' ? 'true' : null"
+                title="Word: заголовки, списки, таблицы и рисунки — стилями Word">{{ canvasExporting==='docx' ? '⏳' : '📄' }} DOCX</button>
+        <button @click="exportCanvas('html')" :disabled="!!canvasExporting" :aria-busy="canvasExporting==='html' ? 'true' : null"
+                title="Одна HTML-страница с картинками и оформлением">{{ canvasExporting==='html' ? '⏳' : '🌐' }} HTML</button>
+        <button @click="copyCanvasDoc" :title="canvas.kind === 'document' ? 'Скопировать с оформлением (вставка в Word/Docs) и как Markdown' : 'Скопировать'">{{ copied ? '✓' : '📋' }} Копировать</button>
+        <span v-if="canvas.version" class="canvas-ver" :title="'Версия документа ' + canvas.version">v{{ canvas.version }}</span>
+      </div>
+      <div v-if="canvasStale" class="canvas-stale" role="status">
+        Модель обновила документ, пока вы правили.
+        <button @click="takeModelCanvas">Показать версию модели</button>
+        <button @click="keepMyCanvas">Оставить мою (версия модели — в ↩)</button>
       </div>
 
       <div class="canvas-body" id="canvas-body" role="tabpanel"
-           :aria-labelledby="canvasView==='edit' ? 'canvas-tab-edit' : 'canvas-tab-preview'">
-        <!-- Редактор (правят и ИИ, и пользователь) -->
+           :aria-labelledby="'canvas-tab-' + canvasView">
+        <!-- Исходник (Markdown / код): правят и ИИ, и пользователь -->
         <textarea v-show="canvasView==='edit'" ref="canvasEditor" v-model="canvas.content"
-                  :class="['canvas-editor', canvas.kind==='code' ? 'mono' : '']"
+                  :class="['canvas-editor', canvas.kind==='code' ? 'mono' : '', canvas.kind==='document' ? 'mono-doc' : '']"
                   @blur="saveCanvas" @mousedown="hideToolbar" @mouseup="onEditorPointerUp"
                   @touchend="onEditorPointerUp" @keyup="onEditorKeyUp" @scroll="hideToolbar"
-                  placeholder="Содержимое канваса…"></textarea>
-        <!-- Предпросмотр: веб-код -> live в iframe; документ -> рендер; прочий код -> как есть -->
+                  placeholder="Содержимое канваса…" aria-label="Исходный текст документа"></textarea>
+        <!-- Визуальный редактор: правка прямо в оформленном документе, сохраняется в Markdown -->
+        <div v-if="canvasView==='rich' && canvas.kind==='document'" class="canvas-doc-scroll">
+          <article :ref="richRef" :class="['doc-page', 'canvas-rich', 'tpl-' + (canvas.template || 'minimal')]"
+                   contenteditable="true" spellcheck="true" aria-label="Визуальный редактор документа"
+                   @input="onRichInput" @blur="onRichBlur" @paste="onRichPaste"></article>
+        </div>
+        <!-- Предпросмотр: веб-код -> live в iframe; документ -> оформленная страница; прочий код -> как есть -->
         <iframe v-if="canvasView==='preview' && canvasIsWeb" class="canvas-preview-frame"
                 :srcdoc="previewSrcdoc" sandbox="allow-scripts allow-modals allow-forms allow-popups"></iframe>
-        <div v-else-if="canvasView==='preview' && canvas.kind==='document'" class="canvas-preview bubble" v-html="renderMd(canvas.content)"></div>
+        <div v-else-if="canvasView==='preview' && canvas.kind==='document'" class="canvas-doc-scroll">
+          <article :class="['doc-page', 'tpl-' + (canvas.template || 'minimal')]" v-html="renderDoc(canvas.content)"
+                   @dblclick="setCanvasView('rich')"></article>
+        </div>
         <pre v-else-if="canvasView==='preview'" class="canvas-preview mono">{{ canvas.content }}</pre>
         <div v-if="canvasBusy" class="canvas-overlay">✨ ИИ дорабатывает…</div>
       </div>
@@ -10068,6 +10477,12 @@ createApp({
           <label class="check"><input type="checkbox" v-model="params.send_avatars" /> Показывать нейросети аватары (внешность персонажа и ролевика)</label>
           <label class="check"><input type="checkbox" v-model="params.web_access" /> 🌐 Доступ в интернет (веб-поиск на каждый запрос)</label>
           <label class="check"><input type="checkbox" v-model="params.image_tool" /> 🎨 Картинки по ходу разговора (модель сама рисует и правит)</label>
+          <label>📄 Документы Canvas (модель пишет, правит по разделам, иллюстрирует)
+            <select v-model="params.doc_tools">
+              <option value="auto">авто — когда открыт документ или просят отчёт/статью/документ</option>
+              <option value="on">всегда</option>
+              <option value="off">выключено</option>
+            </select></label>
           <label class="check"><input type="checkbox" v-model="params.studio" /> 🎬 Veo Studio (ролики Veo, музыка Lyria, монтаж ffmpeg)</label>
           <label v-if="params.studio">Бюджет Veo на один ответ, секунд <span class="range-val">{{ params.studio_veo_seconds }}</span>
             <input type="number" min="0" max="600" step="4" v-model.number="params.studio_veo_seconds"
