@@ -460,6 +460,14 @@ async def sweep(now_ts: float | None = None) -> int:
                     used = (await db.execute(select(models.Message.id).where(
                         cast(models.Message.tts, String).like(f"%{item.id}%")).limit(1))).first()
                     stale = used is None
+            elif item.kind == "canvas_image":
+                # Иллюстрация документа Canvas (2.40.0): нужна, пока на неё ссылается
+                # документ или его история (откат ↩ вернёт картинку на место).
+                if age > UNUSED_TTL:
+                    used = (await db.execute(select(models.Canvas.id).where(
+                        cast(models.Canvas.content, String).like(f"%{item.id}%")
+                        | cast(models.Canvas.history, String).like(f"%{item.id}%")).limit(1))).first()
+                    stale = used is None
             elif not stale and item.status == "stored" and age > UNUSED_TTL:
                 used = (await db.execute(select(models.Message.id).where(
                     cast(models.Message.attachments, String).like(f"%{item.id}%")).limit(1))).first()

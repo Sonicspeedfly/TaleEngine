@@ -87,6 +87,11 @@ class GenerationParams(BaseModel):
     studio: bool = False
     # Сколько секунд Veo можно снять за один ответ (дорого).
     studio_veo_seconds: int = Field(default=24, ge=0, le=600)
+    # 2.40.0: Canvas Studio. canvas_id — документ, открытый рядом с чатом (модель
+    # видит его снимок и правки пользователя); doc_tools — инструменты документов:
+    # auto (документ открыт или просят отчёт/статью/документ), on, off.
+    canvas_id: Optional[int] = None
+    doc_tools: Literal["auto", "on", "off"] = "auto"
 
     @field_validator("studio_veo_seconds", mode="before")
     @classmethod

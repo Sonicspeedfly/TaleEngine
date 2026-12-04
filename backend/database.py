@@ -362,6 +362,9 @@ def _sqlite_add_missing_columns(sync_conn) -> None:
         },
         "canvases": {
             "history": "JSON",
+            "doc_type": "VARCHAR(20) DEFAULT 'markdown'",
+            "version": "INTEGER DEFAULT 1",
+            "meta": "JSON",
         },
         "usage_days": {
             "audio_tokens": "INTEGER DEFAULT 0",

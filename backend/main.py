@@ -70,6 +70,7 @@ from backend import (
     llm_gateway,
     media_refs,
     media_vault,
+    canvas_docs,
     chat_tools,
     memory_service,
     messenger,
@@ -629,6 +630,10 @@ def _make_persist_new(model_used: str):
                 vault_metas = [media_vault.meta_of(it) for mid in dict.fromkeys(tc.media)
                                if (it := await db.get(models.MediaItem, mid)) is not None]
                 msg.attachments = list(msg.attachments or []) + vault_metas
+            if tc is not None and tc.canvas_touched:
+                # Документ, который модель открыла/правила в этом ответе (2.40.0), —
+                # плашкой под ответом: по клику открывается Canvas.
+                msg.canvas_id = tc.canvas_touched[-1]
             await db.commit()
             message_id = msg.id
         # Ход завершён — возможно, пора освежить авто-сводку (фоном, не ждём).
@@ -3333,7 +3338,38 @@ def _canvas_dict(c: models.Canvas) -> dict:
         "id": c.id, "session_id": c.session_id, "source_message_id": c.source_message_id,
         "title": c.title, "kind": c.kind, "language": c.language, "content": c.content,
         "can_undo": bool(c.history),
+        # Canvas Studio (2.40.0)
+        "doc_type": c.doc_type or "markdown", "version": c.version or 1,
+        "template": (c.meta or {}).get("template") or canvas_docs.norm_template(None, c.doc_type or "markdown"),
+        "updated_at": _iso_utc(c.updated_at) if c.updated_at else None,
     }
+
+
+_DOC_WORDS = re.compile(
+    r"(документ|отч[её]т|доклад|стать[юяиеё]|реферат|курсов|диплом|gdd|дизайн-док|канвас|canvas"
+    r"|pdf|docx|word|ворд|whitepaper|презентаци|report|article|document)", re.I)
+
+
+async def _canvas_for_turn(db, session_id: int, params, content: str, messages: list) -> tuple[bool, object]:
+    """
+    Открытый документ (params.canvas_id) → снимок в конец контекста, с diff
+    правок человека с прошлого хода. Возвращает (инструменты документов вкл.?, документ).
+    """
+    mode = getattr(params, "doc_tools", "auto") if params is not None else "auto"
+    canvas = None
+    cid = getattr(params, "canvas_id", None) if params is not None else None
+    if cid:
+        c = await db.get(models.Canvas, cid)
+        if c is not None and c.session_id == session_id and c.kind == "document":
+            canvas = c
+    if canvas is not None and mode != "off":
+        meta = dict(canvas.meta or {})
+        messages.append({"role": "system", "content": canvas_docs.context_note(canvas, meta.get("seen"))})
+        meta["seen"] = (canvas.content or "")[:60000]
+        canvas.meta = meta
+        await db.commit()
+    on = mode == "on" or (mode == "auto" and (canvas is not None or bool(_DOC_WORDS.search(content or ""))))
+    return on, canvas
 
 
 _CANVAS_HISTORY_LIMIT = 30
@@ -3396,14 +3432,21 @@ async def create_canvas(
         ).scalars().first()
         if existing:
             return _canvas_dict(existing)
+    doc_type = canvas_docs.norm_doc_type(payload.get("doc_type"))
+    template = canvas_docs.norm_template(payload.get("template"), doc_type)
+    title = (payload.get("title") or "Без названия")[:300]
+    content = payload.get("content") or ""
+    if not content and payload.get("template"):
+        content = canvas_docs.boilerplate(title, template)
     canvas = models.Canvas(
         owner_id=(user.id if user else None),
         session_id=session_id,
         source_message_id=src,
-        title=(payload.get("title") or "Без названия")[:300],
+        title=title,
         kind=payload.get("kind") or "document",
         language=payload.get("language"),
-        content=payload.get("content") or "",
+        content=content,
+        doc_type=doc_type, version=1, meta={"template": template},
     )
     db.add(canvas)
     await db.commit()
@@ -3426,10 +3469,18 @@ async def update_canvas(
 ):
     """Ручное редактирование канваса (заголовок/тип/язык/содержимое)."""
     canvas = await _canvas_or_403(db, canvas_id, user)
+    old = canvas.content or ""
     for field in ("title", "kind", "language", "content"):
         if field in payload and payload[field] is not None:
             setattr(canvas, field, payload[field])
+    if payload.get("doc_type"):
+        canvas.doc_type = canvas_docs.norm_doc_type(payload["doc_type"])
+    if payload.get("template"):
+        canvas.meta = {**(canvas.meta or {}), "template": canvas_docs.norm_template(payload["template"])}
+    if (canvas.content or "") != old:
+        canvas.version = (canvas.version or 1) + 1
     await db.commit()
+    await db.refresh(canvas)
     return _canvas_dict(canvas)
 
 
@@ -3496,7 +3547,9 @@ async def revise_canvas(
         ))
         _push_history(canvas)
         canvas.content = new_content
+    canvas.version = (canvas.version or 1) + 1
     await db.commit()
+    await db.refresh(canvas)
     return _canvas_dict(canvas)
 
 
@@ -3510,7 +3563,9 @@ async def undo_canvas(
     if hist:
         canvas.content = hist.pop()
         canvas.history = hist
+        canvas.version = (canvas.version or 1) + 1
         await db.commit()
+        await db.refresh(canvas)
     return _canvas_dict(canvas)
 
 
@@ -3524,33 +3579,100 @@ async def delete_canvas(
     return {"ok": True}
 
 
+_EXPORT_MIME = {
+    "pdf": "application/pdf",
+    "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    "html": "text/html; charset=utf-8",
+}
+
+
+async def _canvas_export_bytes(db, canvas, fmt: str) -> bytes:
+    """Документ → файл. PDF — Chromium по HTML (печатные стили), запасной — docx→PDF."""
+    from backend import document_service
+
+    template = (canvas.meta or {}).get("template") or canvas_docs.norm_template(None, canvas.doc_type or "markdown")
+    if canvas.kind != "document":
+        # Код — как раньше: файл-документ с блоком кода.
+        fenced = f"```{canvas.language or ''}\n{canvas.content or ''}\n```"
+        return (document_service.markdown_to_pdf(fenced, canvas.title) if fmt == "pdf"
+                else document_service.markdown_to_docx(fenced, canvas.title) if fmt == "docx"
+                else canvas_docs.render_html(fenced, canvas.title, "minimal").encode("utf-8"))
+    images = await canvas_docs.load_images(db, canvas.content or "", canvas.session_id)
+    if fmt == "docx":
+        return await asyncio.to_thread(canvas_docs.render_docx, canvas.content or "", canvas.title, images)
+    doc_html = canvas_docs.render_html(canvas.content or "", canvas.title, template, images)
+    if fmt == "html":
+        return doc_html.encode("utf-8")
+    pdf, _how = await asyncio.to_thread(canvas_docs.html_to_pdf, doc_html)
+    if pdf:
+        return pdf
+    return await asyncio.to_thread(document_service.markdown_to_pdf, canvas.content or "", canvas.title)
+
+
+def _export_disposition(title: str, ext: str) -> str:
+    from urllib.parse import quote
+
+    name = re.sub(r"[^\w\-. а-яёА-ЯЁ]+", "_", title or "document").strip() or "document"
+    # Имя файла может быть кириллическим — HTTP-заголовки только latin-1, поэтому даём
+    # ASCII-фолбэк + RFC 5987 (filename*) с процент-кодированием UTF-8.
+    ascii_name = re.sub(r"[^A-Za-z0-9_.\-]+", "_", name) or "document"
+    return f"attachment; filename=\"{ascii_name}.{ext}\"; filename*=UTF-8''{quote(name)}.{ext}"
+
+
+async def _post_export_badge(db, canvas, fmt: str, data: bytes, user) -> int | None:
+    """
+    Плашка «📥 файл» в ленте чата (2.40.0): сообщение с вложением из Vault.
+    Модель её не видит (horae_memory пропускает address="file"), ↻ её не трогает.
+    """
+    if not canvas.session_id:
+        return None
+    mid = media_vault.new_id()
+    name = re.sub(r"[\\/:*?\"<>|]+", "_", (canvas.title or "Документ").strip())[:120] or "Документ"
+    path = os.path.join(media_vault.media_dir(), "exports", f"{mid}.{fmt}")
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    await asyncio.to_thread(lambda: open(path, "wb").write(data))
+    mime = _EXPORT_MIME[fmt].split(";")[0]
+    db.add(models.MediaItem(id=mid, session_id=canvas.session_id, owner_id=drafts.owner_of(user), kind="export",
+                            mime=mime, name=f"{name}.{fmt}", size=len(data), received=len(data), path=path,
+                            status="stored", gcs_status="local"))
+    msg = models.Message(session_id=canvas.session_id, role="assistant", address="file", canvas_id=canvas.id,
+                         content=f"📥 Документ «{canvas.title}» — {fmt.upper()}",
+                         attachments=[{"type": "document", "mime": mime, "name": f"{name}.{fmt}", "size": len(data),
+                                       "media_id": mid}],
+                         author_id=user.id if user is not None else None)
+    msg.swipes = [msg.content]
+    db.add(msg)
+    await db.commit()
+    turn_events.publish({"type": "canvas", "session_id": canvas.session_id, "canvas_id": canvas.id,
+                         "version": canvas.version or 1, "action": "export", "message_id": msg.id})
+    return msg.id
+
+
+@app.get("/api/canvas/{canvas_id}/export/{fmt}")
+async def export_canvas_fmt(canvas_id: int, fmt: str, badge: bool = False, user=Depends(current_user),
+                            db: AsyncSession = Depends(get_session)):
+    """
+    Экспорт документа Canvas: pdf (A4, колонтитулы, номера страниц — Chromium),
+    docx (стили Word: заголовки, списки, таблицы, рисунки), html (самодостаточный).
+    badge=true — ещё и плашка с файлом в ленте чата.
+    """
+    canvas = await _canvas_or_403(db, canvas_id, user)
+    fmt = fmt.lower()
+    if fmt not in _EXPORT_MIME:
+        raise HTTPException(400, "Формат: pdf, docx или html")
+    data = await _canvas_export_bytes(db, canvas, fmt)
+    if badge:
+        await _post_export_badge(db, canvas, fmt, data, user)
+    return Response(content=data, media_type=_EXPORT_MIME[fmt],
+                    headers={"Content-Disposition": _export_disposition(canvas.title, fmt)})
+
+
 @app.get("/api/canvas/{canvas_id}/export")
 async def export_canvas(
     canvas_id: int, fmt: str = "docx", user=Depends(current_user), db: AsyncSession = Depends(get_session)
 ):
-    """Экспорт канваса в Docx или PDF."""
-    canvas = await _canvas_or_403(db, canvas_id, user)
-    from urllib.parse import quote
-
-    from backend import document_service
-
-    name = re.sub(r"[^\w\-. а-яёА-ЯЁ]+", "_", canvas.title or "document").strip() or "document"
-    if fmt == "pdf":
-        data = document_service.markdown_to_pdf(canvas.content, canvas.title)
-        media = "application/pdf"
-        ext = "pdf"
-    else:
-        data = document_service.markdown_to_docx(canvas.content, canvas.title)
-        media = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
-        ext = "docx"
-    # Имя файла может быть кириллическим — HTTP-заголовки только latin-1, поэтому даём
-    # ASCII-фолбэк + RFC 5987 (filename*) с процент-кодированием UTF-8.
-    ascii_name = re.sub(r"[^A-Za-z0-9_.\-]+", "_", name) or "document"
-    disposition = (
-        f"attachment; filename=\"{ascii_name}.{ext}\"; "
-        f"filename*=UTF-8''{quote(name)}.{ext}"
-    )
-    return Response(content=data, media_type=media, headers={"Content-Disposition": disposition})
+    """Экспорт канваса (старый адрес): ?fmt=docx|pdf|html."""
+    return await export_canvas_fmt(canvas_id, fmt if fmt in _EXPORT_MIME else "docx", False, user, db)
 
 
 def _detect_canvas(text: str):
@@ -4126,10 +4248,17 @@ async def _start_user_turn(session_id, content, attachments, params, db, reply_t
         from backend import voice
 
         voice_cfg = await voice.load(db)
-    tool_tok = chat_tools.bind(chat_tools.ToolContext(
+    # Canvas Studio (2.40.0): снимок открытого документа (с правками человека) —
+    # в конец контекста; инструменты документов — по настройке doc_tools.
+    canvas_on, open_canvas = await _canvas_for_turn(db, session_id, params, content, messages)
+    tc_new = chat_tools.ToolContext(
         session_id=session_id, connection=connection, vault_ids=vault_ids, voice=voice_cfg,
         current_images=[_attachment_data_uri(a, a.mime or "image/png") for a in attachments or []
-                        if a.type == "image" and not a.media_id and a.data]))
+                        if a.type == "image" and not a.media_id and a.data])
+    tc_new.canvas = canvas_on
+    tc_new.canvas_id = open_canvas.id if open_canvas is not None else None
+    tc_new.owner_id = int(sess.owner_id or 0)
+    tool_tok = chat_tools.bind(tc_new)
     try:
         await generation_manager.start(
             job_id,
@@ -5992,7 +6121,7 @@ if _frontend_dir.exists():
         снимает выбор: адрес меняется РОВНО тогда, когда изменился файл.
         """
         html = (_frontend_dir / "index.html").read_text(encoding="utf-8")
-        for asset in ("app.js", "styles.css", "horae.js", "player.js"):
+        for asset in ("app.js", "styles.css", "canvas-doc.css", "horae.js", "player.js"):
             html = html.replace(f'"/{asset}"', f'"/{asset}?v={_asset_version(asset)}"')
         html = _localize_cdn(html, _vendor_files())
         return Response(html, media_type="text/html; charset=utf-8")

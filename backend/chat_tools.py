@@ -120,6 +120,11 @@ class ToolContext:
     veo_seconds: int = 0                                 # снято Veo в этом ответе
     veo_budget: int | None = None
     voice: dict | None = None                            # ElevenLabs (2.37.0): ключи и голоса, только на сервере
+    canvas: bool = False                                 # Canvas Studio (2.40.0): инструменты документов
+    canvas_id: int | None = None                         # открытый документ
+    canvas_touched: list = field(default_factory=list)   # документы, изменённые в этом ответе
+    canvas_visuals: int = 0                              # иллюстраций нарисовано за ответ
+    owner_id: int = 0
     calls: list = field(default_factory=list)            # вызовы последнего раунда
     images: list = field(default_factory=list)           # нарисованное в этом ответе
     cache: dict = field(default_factory=dict)            # повтор хода не платит дважды
@@ -138,7 +143,16 @@ class ToolContext:
             from backend import studio
 
             out += studio.specs(self)
+        if self.canvas:
+            from backend import canvas_tools
+
+            out += canvas_tools.SPECS
         return out
+
+    @property
+    def max_rounds(self) -> int:
+        """Документ и студия — многошаговая работа (открыть, написать, проиллюстрировать)."""
+        return 8 if (self.canvas or self.studio) else MAX_ROUNDS
 
     async def run(self, calls: list[dict], text: str = "") -> list[dict]:
         """Выполнить вызовы: сообщения assistant(tool_calls) + tool + user с картинками."""
@@ -192,6 +206,15 @@ class ToolContext:
                 raise ValueError("аргументы — не объект")
         except Exception as exc:  # noqa: BLE001
             return {"result": {"ok": False, "error": f"Не разобрал аргументы: {exc}"}}
+        from backend import canvas_tools
+
+        if name in canvas_tools.names():
+            if not self.canvas:
+                return {"result": {"ok": False, "error": "Инструменты документов сейчас выключены."}}
+            res = await canvas_tools.run(self, name, args)
+            if name == "canvas_insert_visual" and res["result"].get("ok"):
+                self.cache[key] = res   # платная картинка: повтор хода не рисует её второй раз
+            return res
         if name == "media_inspect_segment":
             res = await self._inspect(args)
             self.cache[key] = res

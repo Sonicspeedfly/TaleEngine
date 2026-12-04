@@ -1,0 +1,89 @@
+/*
+ * Оформление документа Canvas Studio (2.40.0) — ОДНО на предпросмотр в чате и
+ * на экспорт (HTML, PDF через Chromium). Корень — .doc-page + .tpl-<шаблон>.
+ * Цвета документа не зависят от темы приложения: документ — «бумага».
+ */
+.doc-page {
+  --doc-ink: #1d2128; --doc-soft: #59606d; --doc-line: #d9dde4; --doc-accent: #3a55c4; --doc-paper: #ffffff;
+  --doc-code: #f4f5f8;
+  background: var(--doc-paper); color: var(--doc-ink);
+  font-family: "Georgia", "Times New Roman", "DejaVu Serif", serif; font-size: 16px; line-height: 1.65;
+  max-width: 820px; margin: 0 auto; padding: 48px 56px; box-sizing: border-box;
+  overflow-wrap: anywhere;
+}
+.doc-page h1, .doc-page h2, .doc-page h3, .doc-page h4 {
+  font-family: "Inter", "Segoe UI", "Helvetica Neue", Arial, "DejaVu Sans", sans-serif;
+  line-height: 1.25; color: var(--doc-ink); margin: 1.6em 0 .55em;
+}
+.doc-page h1 { font-size: 2.05em; margin-top: 0; letter-spacing: -.01em; }
+.doc-page h2 { font-size: 1.45em; padding-bottom: .25em; border-bottom: 1px solid var(--doc-line); }
+.doc-page h3 { font-size: 1.18em; }
+.doc-page h4 { font-size: 1em; text-transform: uppercase; letter-spacing: .04em; color: var(--doc-soft); }
+.doc-page p { margin: 0 0 .9em; }
+.doc-page a { color: var(--doc-accent); }
+.doc-page ul, .doc-page ol { margin: 0 0 1em; padding-left: 1.5em; }
+.doc-page li { margin: .2em 0; }
+.doc-page blockquote { margin: 1em 0; padding: .6em 1em; border-left: 3px solid var(--doc-accent);
+  background: #f6f7fb; color: #353b46; }
+.doc-page blockquote p:last-child { margin-bottom: 0; }
+.doc-page code { font-family: ui-monospace, "JetBrains Mono", Consolas, "DejaVu Sans Mono", monospace; font-size: .88em;
+  background: var(--doc-code); padding: .1em .35em; border-radius: 4px; }
+.doc-page pre { background: var(--doc-code); padding: 12px 14px; border-radius: 8px; overflow-x: auto; font-size: .85em;
+  line-height: 1.45; }
+.doc-page pre code { background: none; padding: 0; }
+.doc-page hr { border: 0; border-top: 1px solid var(--doc-line); margin: 2em 0; }
+.doc-page table { border-collapse: collapse; width: 100%; margin: 1em 0 1.4em; font-size: .92em;
+  font-family: "Inter", "Segoe UI", Arial, "DejaVu Sans", sans-serif; }
+.doc-page th, .doc-page td { border: 1px solid var(--doc-line); padding: 7px 10px; text-align: left; vertical-align: top; }
+.doc-page th { background: #f1f3f8; font-weight: 600; }
+.doc-page tr:nth-child(even) td { background: #fafbfd; }
+.doc-page img { max-width: 100%; height: auto; }
+.doc-page .page-break { height: 0; border: 0; margin: 0; }
+
+/* Иллюстрации (canvas_insert_visual): фигура с подписью, пропорции. */
+.doc-page figure.canvas-visual { margin: 1.6em 0; break-inside: avoid; page-break-inside: avoid; }
+.doc-page figure.canvas-visual img { display: block; width: 100%; border-radius: 10px; object-fit: cover;
+  box-shadow: 0 1px 2px rgba(0,0,0,.08), 0 6px 20px rgba(20,30,60,.10); }
+.doc-page figure.canvas-visual.ar-16-9 img { aspect-ratio: 16 / 9; }
+.doc-page figure.canvas-visual.ar-4-3 img { aspect-ratio: 4 / 3; }
+.doc-page figure.canvas-visual.ar-1-1 img { aspect-ratio: 1 / 1; max-width: 70%; margin: 0 auto; }
+.doc-page figure.canvas-visual figcaption { margin-top: .55em; font-size: .86em; color: var(--doc-soft); text-align: center;
+  font-family: "Inter", "Segoe UI", Arial, "DejaVu Sans", sans-serif; }
+.doc-page figure.canvas-visual.st-dark_aesthetic { background: #10131b; padding: 14px; border-radius: 14px; }
+.doc-page figure.canvas-visual.st-dark_aesthetic figcaption { color: #b9c2d6; }
+.doc-page figure.canvas-visual.st-infographic img { border-radius: 6px; box-shadow: none; border: 1px solid var(--doc-line); }
+.doc-page figure.canvas-visual.st-academic_illustration img { border-radius: 2px; box-shadow: none; }
+.doc-page figure.canvas-visual.st-academic_illustration figcaption { font-style: italic; text-align: left; }
+
+/* ---------- Шаблоны ---------- */
+/* Академический отчёт: титульный блок по центру, нумерация разделов. */
+.doc-page.tpl-academic_report { font-size: 15.5px; text-align: justify; hyphens: auto; counter-reset: h2; }
+.doc-page.tpl-academic_report > h1:first-child { text-align: center; font-size: 1.9em; margin-bottom: .2em; }
+.doc-page.tpl-academic_report > h1:first-child + p { text-align: center; color: var(--doc-soft); margin-bottom: 2.2em;
+  padding-bottom: 1.2em; border-bottom: 2px solid var(--doc-ink); }
+.doc-page.tpl-academic_report h2 { counter-increment: h2; counter-reset: h3; border-bottom: 0; font-size: 1.3em; }
+.doc-page.tpl-academic_report h2::before { content: counter(h2) ". "; color: var(--doc-accent); }
+.doc-page.tpl-academic_report h3 { counter-increment: h3; }
+.doc-page.tpl-academic_report h3::before { content: counter(h2) "." counter(h3) " "; color: var(--doc-soft); }
+
+/* Дизайн-документ игры: плотная современная вёрстка, акцентные разделы. */
+.doc-page.tpl-gdd { font-family: "Inter", "Segoe UI", Arial, "DejaVu Sans", sans-serif; font-size: 15px; --doc-accent: #7a4ad8; }
+.doc-page.tpl-gdd > h1:first-child { font-size: 2.3em; padding: 28px 28px 22px; margin: -8px -8px 1.2em; border-radius: 14px; color: #fff;
+  background: linear-gradient(135deg, #24133f, #3d1f73 55%, #7a4ad8); }
+.doc-page.tpl-gdd h2 { border-bottom: 0; padding-left: 12px; border-left: 4px solid var(--doc-accent); }
+.doc-page.tpl-gdd table th { background: #f0eafb; }
+
+/* Чистая статья: крупный лид, узкая колонка. */
+.doc-page.tpl-clean_article { max-width: 720px; font-size: 17px; }
+.doc-page.tpl-clean_article > h1:first-child { font-size: 2.4em; }
+.doc-page.tpl-clean_article > h1:first-child + blockquote,
+.doc-page.tpl-clean_article > h1:first-child + p { font-size: 1.15em; color: var(--doc-soft); border: 0; background: none; padding: 0; }
+.doc-page.tpl-clean_article h2 { border-bottom: 0; }
+
+.doc-page.tpl-minimal { font-family: "Inter", "Segoe UI", Arial, "DejaVu Sans", sans-serif; }
+.doc-page.tpl-minimal h2 { border-bottom: 0; }
+
+@media (max-width: 640px) {
+  .doc-page { padding: 22px 18px; font-size: 15px; }
+  .doc-page.tpl-gdd > h1:first-child { padding: 18px; }
+}

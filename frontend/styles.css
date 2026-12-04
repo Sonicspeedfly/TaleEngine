@@ -2587,3 +2587,40 @@ input[type="range"] { width: 100%; margin: 2px 0; box-sizing: border-box; }
 .voice-card select { width: 100%; }
 .voice-preview, .voice-test-out audio { width: 100%; margin: 6px 0; }
 .voice-test { margin-top: 8px; }
+
+/* ---------- Canvas Studio (2.40.0) ---------- */
+.canvas-split { flex: none; width: 6px; margin: 0 -3px; position: relative; z-index: 2; cursor: col-resize;
+  background: transparent; touch-action: none; }
+.canvas-split::after { content: ""; position: absolute; top: 0; bottom: 0; left: 2px; width: 2px; background: transparent;
+  transition: background var(--dur-1, .15s); }
+.canvas-split:hover::after, .canvas-split:focus-visible::after, body.canvas-resizing .canvas-split::after { background: var(--accent-border); }
+.canvas-split:focus-visible { outline: none; }
+body.canvas-resizing { cursor: col-resize; user-select: none; }
+body.canvas-resizing iframe, body.canvas-resizing .canvas-doc-scroll { pointer-events: none; }
+.canvas-pane.canvas-full { position: fixed; inset: 0; z-index: var(--z-canvas-full); width: 100%; border-left: none; }
+.canvas-head { flex-wrap: wrap; }
+.canvas-docsel { max-width: 170px; flex: 0 1 auto; }
+.canvas-head .canvas-title { flex: 1 1 140px; min-width: 120px; }
+.canvas-export { display: flex; align-items: center; gap: 6px; padding: 6px 10px; border-bottom: 1px solid var(--border-subtle);
+  background: var(--surface-1); flex-wrap: wrap; }
+.canvas-export button { font-size: var(--fs-100); padding: 4px 10px; min-height: 28px; }
+.canvas-ver { margin-left: auto; font-size: var(--fs-100); color: var(--text-tertiary); font-variant-numeric: tabular-nums; }
+.canvas-stale { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 6px 12px; font-size: var(--fs-100);
+  background: var(--surface-selected); color: var(--text-primary); }
+.canvas-stale button { font-size: var(--fs-100); padding: 3px 10px; }
+/* Документ — «бумага» на сером столе (цвета документа не зависят от темы). */
+.canvas-doc-scroll { width: 100%; height: 100%; overflow-y: auto; background: #e9ebf0; padding: 18px; box-sizing: border-box; }
+.canvas-doc-scroll .doc-page { box-shadow: 0 1px 3px rgba(0,0,0,.08), 0 8px 28px rgba(20,30,60,.10); border-radius: 4px; min-height: 100%; }
+.canvas-doc-scroll .doc-page .page-break { border-top: 2px dashed #c2c8d3; margin: 28px -56px; position: relative; }
+.canvas-doc-scroll .doc-page .page-break::after { content: "разрыв страницы"; position: absolute; top: -10px; left: 50%;
+  transform: translateX(-50%); background: #fff; color: #8a909c; font: 11px/1 "Inter", Arial, sans-serif; padding: 2px 8px; }
+.canvas-rich { outline: none; cursor: text; }
+.canvas-rich:focus-visible { box-shadow: 0 0 0 2px var(--accent-border), 0 8px 28px rgba(20,30,60,.10); }
+.canvas-editor.mono-doc { font-family: "Cascadia Code", Consolas, monospace; font-size: var(--fs-200); line-height: 1.55; }
+@media (max-width: 767.98px) {
+  .canvas-split { display: none; }
+  .canvas-doc-scroll { padding: 8px; }
+  .canvas-doc-scroll .doc-page .page-break { margin: 22px -18px; }
+  .canvas-docsel { max-width: 46vw; }
+  .canvas-title { flex-basis: 100%; order: 5; }
+}
