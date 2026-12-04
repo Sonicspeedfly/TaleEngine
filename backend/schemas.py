@@ -157,6 +157,8 @@ class CharacterRead(CharacterBase):
     # Закреплён ли наверху списка. В модели хранится дата, наружу отдаём флаг:
     # схема читается из ORM (from_attributes), поэтому вычисляем его свойством.
     pinned: bool = False
+    # Голос персонажа (2.39.0) — нормализованный backend/speech.char_voice.
+    voice: Optional[dict[str, Any]] = None
 
 
 class HoraeEntryBase(BaseModel):
@@ -200,6 +202,7 @@ class CharacterUpdate(BaseModel):
     model: Optional[str] = None
     avatar_path: Optional[str] = None
     generation_params: Optional[dict[str, Any]] = None
+    voice: Optional[dict[str, Any]] = None   # голос персонажа (2.39.0)
 
 
 class HoraeEntryUpdate(BaseModel):

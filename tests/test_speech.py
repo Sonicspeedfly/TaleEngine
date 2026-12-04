@@ -1,0 +1,231 @@
+"""Голос персонажа (2.39.0): озвучка реплик ElevenLabs с режиссурой и кэшем."""
+import os
+
+import httpx
+import pytest
+
+from backend import llm_gateway, media_vault, speech
+
+
+class _Resp:
+    def __init__(self, code=200, content=b"ID3mp3-frames", js=None):
+        self.status_code, self.content, self._js, self.text = code, content, js, "err"
+
+    def json(self):
+        return self._js
+
+
+@pytest.fixture
+def eleven(monkeypatch, tmp_path):
+    """Подменённый ElevenLabs и режиссёр: считаем вызовы, запоминаем запросы."""
+    from backend.config import settings
+
+    monkeypatch.setattr(settings, "MEDIA_DIR", str(tmp_path / "media"))
+    calls = {"tts": [], "llm": []}
+
+    class Client:
+        def __init__(self, *a, **k):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        async def post(self, url, json=None, headers=None):
+            calls["tts"].append({"url": url, "body": json, "key": (headers or {}).get("xi-api-key")})
+            return _Resp()
+
+        async def get(self, url, headers=None):
+            return _Resp(js={"voices": [{"voice_id": "VoiceAAA1111", "name": "Джеми", "labels": {"age": "young"},
+                                         "preview_url": "https://example/p.mp3"}]})
+
+    async def fake_complete(messages, params=None, connection=None, kind="service"):
+        calls["llm"].append({"model": params.model, "conn": connection, "messages": messages, "kind": kind})
+        return "[sighs] " + messages[-1]["content"]
+
+    async def no_probe(path):
+        return 2500
+    monkeypatch.setattr(httpx, "AsyncClient", Client)
+    monkeypatch.setattr(llm_gateway, "complete", fake_complete)
+    monkeypatch.setattr(media_vault, "probe_duration_ms", no_probe)
+    return calls
+
+
+def _setup(client, voice_id="VoiceAAA1111", directing=True):
+    """Ключ — в «Подключении», голос — в карточке персонажа, реплика ассистента — в чате."""
+    client.put("/api/admin/studio/voice", json={"keys": [{"name": "A", "key": "sk_test_key"}], "model": "eleven_v4"})
+    conn = client.get("/api/settings/connection").json()
+    conn.update(summary_model="gemini-flash", default_model="gemini-pro",
+                accounts=[{"name": "Основной", "prefix": ""}, {"name": "Сестра", "prefix": "acc2/"}],
+                active_account=1)
+    client.put("/api/settings/connection", json=conn)
+    ch = client.post("/api/characters", json={"name": "Джеми", "personality": "язвительная",
+                                             "first_message": "*усмехается* Опять ты? Ну, садись."}).json()
+    client.patch(f"/api/characters/{ch['id']}", json={"voice": {
+        "voice_id": voice_id, "voice_name": "Джеми", "voice_description": "хрипловатая, ленивая усмешка",
+        "voice_settings": {"stability": 0.4, "similarity_boost": 0.9, "style": 0.5},
+        "directing_enabled": directing}})
+    sid = client.post(f"/api/sessions?character_id={ch['id']}").json()["session_id"]
+    msgs = client.get(f"/api/sessions/{sid}/messages").json()
+    mid = next(m["id"] for m in msgs if m["role"] == "assistant")
+    return ch, sid, mid
+
+
+def _cleanup(client):
+    client.put("/api/admin/studio/voice", json={"keys": []})
+    conn = client.get("/api/settings/connection").json()
+    conn.update(accounts=[{"name": "Основной", "prefix": ""}], active_account=0)
+    client.put("/api/settings/connection", json=conn)
+
+
+def test_voice_message_end_to_end_and_cache(client, eleven):
+    ch, sid, mid = _setup(client)
+    try:
+        assert client.get("/api/characters").json()[-1]["voice"]["voice_settings"]["stability"] == 0.4
+        r = client.post("/api/voice/speak-message", json={"message_id": str(mid)})
+        assert r.status_code == 200, r.text
+        out = r.json()
+        assert out["cached"] is False and out["duration_sec"] == 2.5
+        # Режиссура: теги расставлены, Markdown-звёздочки ушли, слова на месте.
+        assert out["directed_script"].startswith("[sighs]") and "Опять ты? Ну, садись." in out["directed_script"]
+        assert "*" not in out["directed_script"]
+        tts = eleven["tts"][0]
+        assert tts["url"].endswith("/text-to-speech/VoiceAAA1111?output_format=mp3_44100_128")
+        assert tts["key"] == "sk_test_key" and tts["body"]["model_id"] == "eleven_v4"
+        # Eleven v4: только стабильность и сходство.
+        assert tts["body"]["voice_settings"] == {"stability": 0.4, "similarity_boost": 0.9}
+        # Режиссёр — строго основной аккаунт: без acc2/, активный — основной.
+        llm = eleven["llm"][0]
+        assert llm["model"] == "gemini-flash" and llm_gateway.account_prefix(llm["conn"]) == ""
+        assert "хрипловатая" in llm["messages"][0]["content"]
+        # Файл — в media/speech и отдаётся по ссылке.
+        audio = client.get(out["audio_url"])
+        assert audio.status_code == 200 and audio.content == b"ID3mp3-frames"
+        # Кэш: повтор — мгновенно, ни ElevenLabs, ни LLM.
+        again = client.post("/api/voice/speak-message", json={"message_id": mid}).json()
+        assert again["cached"] is True and again["media_id"] == out["media_id"]
+        assert len(eleven["tts"]) == 1 and len(eleven["llm"]) == 1
+        # В списке сообщений озвучка уже есть — плеер без запроса.
+        m = next(x for x in client.get(f"/api/sessions/{sid}/messages").json() if x["id"] == mid)
+        assert m["tts"]["media_id"] == out["media_id"]
+        # Переозвучить принудительно — новый файл, старый удалён.
+        forced = client.post("/api/voice/speak-message", json={"message_id": mid, "force_regenerate": True}).json()
+        assert forced["cached"] is False and forced["media_id"] != out["media_id"] and len(eleven["tts"]) == 2
+        assert client.get(out["audio_url"]).status_code == 404
+        # Свой текст (поправленные теги) — как есть, без режиссуры.
+        own = client.post("/api/voice/speak-message",
+                          json={"message_id": mid, "custom_text": "[whispers] Опять ты…"}).json()
+        assert own["directed_script"] == "[whispers] Опять ты…" and len(eleven["llm"]) == 2
+    finally:
+        _cleanup(client)
+
+
+def test_changing_character_voice_applies_without_connection_tab(client, eleven):
+    ch, sid, mid = _setup(client)
+    try:
+        client.post("/api/voice/speak-message", json={"message_id": mid})
+        before = client.get("/api/settings/connection").json()
+        client.patch(f"/api/characters/{ch['id']}", json={"voice": {"voice_id": "VoiceBBB2222", "voice_name": "Новый"}})
+        r = client.post("/api/voice/speak-message", json={"message_id": mid}).json()
+        assert r["cached"] is False and eleven["tts"][-1]["url"].split("/text-to-speech/")[1].startswith("VoiceBBB2222")
+        assert r["voice_name"] == "Новый"
+        assert client.get("/api/settings/connection").json() == before
+    finally:
+        _cleanup(client)
+
+
+def test_errors_are_human(client, eleven):
+    ch, sid, mid = _setup(client, voice_id="")
+    try:
+        r = client.post("/api/voice/speak-message", json={"message_id": mid})
+        assert r.status_code == 400 and "Голос персонажа" in r.json()["detail"]
+        client.patch(f"/api/characters/{ch['id']}", json={"voice": {"voice_id": "VoiceAAA1111"}})
+        client.put("/api/admin/studio/voice", json={"keys": []})
+        r = client.post("/api/voice/speak-message", json={"message_id": mid})
+        assert r.status_code == 400 and "Подключение" in r.json()["detail"]
+        user_msg = client.post("/api/voice/speak-message", json={"message_id": "abc"})
+        assert user_msg.status_code == 422
+    finally:
+        _cleanup(client)
+
+
+def test_voices_list_and_sample(client, eleven):
+    ch, sid, mid = _setup(client, directing=False)
+    try:
+        vs = client.get("/api/voice/voices?force=true").json()
+        assert vs["voices"][0]["preview_url"] and "sk_" not in str(vs)
+        r = client.post("/api/voice/test", json={"character_id": ch["id"],
+                                                 "voice": {"voice_id": "VoiceCCC3333", "directing_enabled": False}})
+        assert r.status_code == 200, r.text
+        body = r.json()
+        assert body["audio"].startswith("data:audio/mpeg;base64,") and "[" not in body["script"]
+        assert "/text-to-speech/VoiceCCC3333" in eleven["tts"][-1]["url"]   # голос из формы, ещё не сохранённый
+    finally:
+        _cleanup(client)
+
+
+@pytest.mark.asyncio
+async def test_sweep_removes_orphan_speech(tmp_path, monkeypatch):
+    from datetime import datetime, timedelta
+
+    from backend import models
+    from backend.config import settings
+    from backend.database import AsyncSessionLocal, init_db
+
+    await init_db()
+    monkeypatch.setattr(settings, "MEDIA_DIR", str(tmp_path / "m"))
+    path = tmp_path / "s.mp3"
+    path.write_bytes(b"x")
+    old = datetime.utcnow() - timedelta(hours=3)
+    async with AsyncSessionLocal() as db:
+        db.add(models.MediaItem(id="speechorphan0001", session_id=1, owner_id=0, kind="speech", mime="audio/mpeg",
+                                name="s.mp3", size=1, received=1, path=str(path), status="stored",
+                                gcs_status="local", created_at=old))
+        await db.commit()
+    await media_vault.sweep()
+    async with AsyncSessionLocal() as db:
+        assert await db.get(models.MediaItem, "speechorphan0001") is None
+    assert not os.path.exists(path)
+
+
+def test_settings_per_model_and_text_cleanup():
+    s = speech.char_voice({"voice_settings": {"stability": 0.7, "similarity_boost": "x", "style": 2}})["voice_settings"]
+    assert s == {"stability": 0.7, "similarity_boost": 0.8, "style": 1.0, "use_speaker_boost": True}
+    assert speech.api_settings("eleven_v3", s)["stability"] == 0.5          # v3 — ступени 0 / 0.5 / 1
+    assert set(speech.api_settings("eleven_multilingual_v2", s)) == {"stability", "similarity_boost", "style",
+                                                                      "use_speaker_boost"}
+    assert speech.char_voice({"voice_id": "../../x"})["voice_id"] == ""
+    t = speech.clean_text("# Глава\n*улыбается* **Привет**, [сайт](https://x.y)! ```py\ncode\n``` <horae>t</horae>")
+    assert t == "Глава\nулыбается Привет, сайт!"
+    parts = speech.chunks("Фраза. " * 2000, 4000)
+    assert len(parts) > 1 and all(len(p) <= 4000 for p in parts)
+
+
+def test_director_sees_actions_truncation_falls_back_custom_follows_text(client, eleven, monkeypatch):
+    ch, sid, mid = _setup(client)
+    try:
+        client.post("/api/voice/speak-message", json={"message_id": mid})
+        # Режиссёр получает «*усмехается*» со звёздочками — понимает, что это действие.
+        assert "*усмехается*" in eleven["llm"][0]["messages"][-1]["content"]
+
+        # Ответ режиссёра оборван лимитом вывода — озвучиваем чистый текст, а не обрубок.
+        async def cut(messages, params=None, connection=None, kind="service"):
+            box = llm_gateway._FINISH_PROBE.get()
+            if box is not None:
+                box["finish_reason"] = "length"
+            return "[sighs] Опять"
+        monkeypatch.setattr(llm_gateway, "complete", cut)
+        r = client.post("/api/voice/speak-message", json={"message_id": mid, "force_regenerate": True}).json()
+        assert r["directed_script"] == "усмехается Опять ты? Ну, садись."
+
+        # Своя озвучка — только для того текста реплики, под который её делали.
+        client.post("/api/voice/speak-message", json={"message_id": mid, "custom_text": "[whispers] Тише."})
+        m = next(x for x in client.get(f"/api/sessions/{sid}/messages").json() if x["id"] == mid)
+        assert m["tts"]["directed_script"] == "[whispers] Тише."
+        client.patch(f"/api/messages/{mid}", json={"content": "Совсем другой текст."})
+        m = next(x for x in client.get(f"/api/sessions/{sid}/messages").json() if x["id"] == mid)
+        assert m["content"] == "Совсем другой текст." and m["tts"] is None
+    finally:
+        _cleanup(client)

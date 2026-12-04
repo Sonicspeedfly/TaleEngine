@@ -122,7 +122,8 @@ async def list_remote(cfg: dict) -> list[dict]:
     if r.status_code >= 300:
         raise ValueError(f"ElevenLabs ({r.status_code}): {r.text[:200]}")
     return [{"voice_id": v.get("voice_id"), "name": v.get("name"),
-             "description": ", ".join(f"{k}: {val}" for k, val in (v.get("labels") or {}).items())[:200]}
+             "description": ", ".join(f"{k}: {val}" for k, val in (v.get("labels") or {}).items())[:200],
+             "preview_url": v.get("preview_url") or ""}
             for v in r.json().get("voices") or []]
 
 

@@ -53,6 +53,10 @@ class Character(Base):
     # Настройки профиля ложатся поверх глобальных во всех чатах с персонажем
     # (как «профиль карточки» плагина, но без ручной подгрузки).
     horae_profile: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    # Голос персонажа для озвучки (2.39.0, backend/speech.py): voice_id
+    # ElevenLabs, описание манеры, ползунки, режиссура. Ключи — не здесь,
+    # а во вкладке «Подключение».
+    voice: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
 
     sessions = relationship("ChatSession", back_populates="character")
@@ -166,6 +170,9 @@ class Message(Base):
     # переключение варианта ответа переключает и состояние сюжета.
     # side — «побочная сцена»: сообщение не влияет на состояние и хронологию.
     horae: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    # Озвучка реплики (2.39.0): {media_id, voice_id, text_hash, script, …} —
+    # кэш: тот же текст тем же голосом повторно в ElevenLabs не уходит.
+    tts: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
 
     session = relationship("ChatSession", back_populates="messages")
