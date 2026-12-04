@@ -281,9 +281,18 @@ def history_content(text: str, metas, *, current: bool = False, priority: int = 
     Та же разметка, что у llm_gateway.build_user_content (подпись с именем
     перед каждым медиа-файлом), только без данных. Без файлов — строка.
     """
+    from backend import media_vault
+
     blocks: list = []
-    items = [ph for ph in (placeholder(meta, priority=priority) for meta in metas or []) if ph]
+    metas = [m for m in metas or [] if isinstance(m, dict)]
+    # Файлы Media Vault (2.32.0): на ответе на ЭТУ реплику — ссылкой gs://, в
+    # следующих ходах — коротким тегом, а не тем же большим файлом снова.
+    vault = [m for m in metas if media_vault.is_vault(m)]
+    items = [ph for ph in (placeholder(meta, priority=priority) for meta in metas
+                           if not media_vault.is_vault(meta)) if ph]
     media = [ph[MARK]["kind"] for ph in items if ph[MARK]["kind"] in ("image", "video", "audio")]
+    if current:
+        media += [m.get("type") for m in vault if m.get("uri")]
     if current and media:
         # Та же пометка, что у build_user_content(current=True): перегенерация
         # видит реплику так же, как исходный ход.
@@ -305,6 +314,13 @@ def history_content(text: str, metas, *, current: bool = False, priority: int = 
         label += f" — {_KIND_RU.get(te['kind'], 'документ')}]"
         blocks.append({"type": "text", "text": label})
         blocks.append(ph)
+    for meta in vault:
+        if current and meta.get("uri"):
+            blocks.append({"type": "text", "text": f"[Файл в этом сообщении: «{meta.get('name') or 'файл'}» — "
+                                                   f"{_KIND_RU.get(meta.get('type'), 'файл')}]"})
+            blocks.append(ref_block(meta["uri"], meta.get("mime") or "video/mp4"))
+        else:
+            blocks.append({"type": "text", "text": media_vault.vault_tag(meta)})
     if not blocks:
         return text
     return ([{"type": "text", "text": text}] if text else []) + blocks

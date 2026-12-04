@@ -4673,7 +4673,7 @@ createApp({
       }
       // Файл ещё грузится в черновик — ждём (на плашке видно сколько осталось):
       // догрузится и уйдёт ссылкой, а не второй загрузкой с телефона.
-      if (!canvasPath && this.pendingAttachments.some((a) => a.uploading)) {
+      if (!canvasPath && this.pendingAttachments.some((a) => a.uploading || a.vaultStage === "gcs")) {
         this.waitingFiles = true;
         await this._awaitDraftUploads();
         this.waitingFiles = false;
@@ -4720,7 +4720,9 @@ createApp({
       // черновика или его загрузка не удалась): их байты придётся слать сейчас.
       const bigList = pend.filter((a) => !byRef(a) && !a.data && attFiles[a.id]);
       // JSON-вложения по порядку: из черновика — ссылкой, остальные — data:URI.
-      const attachments = pend.filter((a) => byRef(a) || a.data).map((a) => (byRef(a)
+      const attachments = pend.filter((a) => a.media_id || byRef(a) || a.data).map((a) => (a.media_id
+        ? { type: a.type, mime: a.mime, name: a.name, media_id: a.media_id }
+        : byRef(a)
         ? { type: a.type, mime: a.mime, name: a.name, draft_fid: a.draftFid }
         : { type: a.type, data: a.data, mime: a.mime, name: a.name }));
       // Ответ — только на сообщение ЭТОГО чата (выбор из другого чата не уходит).
@@ -4729,6 +4731,7 @@ createApp({
       // в пузыре работает лёгкое превью (objectURL), а не base64.
       const displayAtts = pend.map((a) => ({
         type: a.type, mime: a.mime, name: a.name, size: a.size, data: a.data, preview: a.preview,
+        media_id: a.media_id, duration_ms: a.duration_ms,
       }));
       this.messages.push({ id: "tmp", role: "user", content, attachments: displayAtts, swipes: [content], active_swipe: 0, created_at: new Date().toISOString(),
         author: this.currentUserObj ? { id: this.currentUserObj.id, name: this.currentUserObj.username } : null });
@@ -5160,6 +5163,13 @@ createApp({
         // Берём РЕАКТИВНУЮ ссылку из массива (Vue оборачивает элемент) — иначе
         // мутация полей не вызовет перерисовку спиннера/превью.
         const att = this.pendingAttachments[this.pendingAttachments.length - 1];
+        if (this._isVaultFile(type, file.size)) {
+          // Media Vault (2.32.0): видео и длинное аудио — кусками на сервер и в
+          // хранилище Google, модели — ссылкой. Без base64 и без черновика.
+          try { att.preview = URL.createObjectURL(file); } catch (e) {}
+          this._vaultUpload(att, file);
+          continue;
+        }
         this._draftUpload(att, file, raw.name);   // в черновик чата — видно и с других устройств
         if (file.size > INLINE_MAX) {
           // Большой файл: оставляем на диске, превью — лёгкий objectURL.
@@ -5330,6 +5340,7 @@ createApp({
       // v — версия файла: после правки вложений под тем же индексом может быть
       // другой файл, а браузер держит ссылку в кэше неделю.
       const a = (m.attachments || [])[i];
+      if (a && a.media_id) return this.vaultMediaUrl(a.media_id);   // Media Vault (2.32.0)
       const v = a && a.v ? "v=" + a.v : "";
       const qs = [q, v].filter(Boolean).join("&");
       return "/api/messages/" + m.id + "/att/" + i + (qs ? "?" + qs : "");
@@ -5719,6 +5730,96 @@ createApp({
         xhr.send(body);
       });
     },
+    // ---------- Media Vault (2.32.0): большие видео и аудио ----------
+    _isVaultFile(type, size) {
+      return (type === "video" && size > 5 * 1048576) || (type === "audio" && size > 15 * 1048576);
+    },
+    // Кусок файла — PUT с прогрессом. 409 несёт received: сколько сервер уже принял.
+    _vaultPut(mid, offset, blob, onProgress) {
+      return new Promise((resolve, reject) => {
+        const xhr = new XMLHttpRequest();
+        xhr.open("PUT", "/api/media/upload/" + mid + "?offset=" + offset);
+        const h = this.authHeaders();
+        for (const k of Object.keys(h)) xhr.setRequestHeader(k, h[k]);
+        xhr.setRequestHeader("Content-Type", "application/octet-stream");
+        xhr.timeout = 180000;
+        xhr.upload.onprogress = (e) => onProgress && onProgress(e.loaded || 0);
+        xhr.onload = () => {
+          let data = null;
+          try { data = JSON.parse(xhr.responseText); } catch (e) {}
+          if (xhr.status >= 200 && xhr.status < 300) return resolve(data || {});
+          const err = new Error((data && (data.detail && (data.detail.detail || data.detail))) || ("HTTP " + xhr.status));
+          err.status = xhr.status;
+          if (xhr.status === 409 && data && data.detail && data.detail.received != null) err.received = data.detail.received;
+          reject(err);
+        };
+        xhr.onerror = () => reject(new Error("сеть"));
+        xhr.ontimeout = () => reject(new Error("таймаут"));
+        xhr.send(blob);
+      });
+    },
+    async _vaultUpload(att, file) {
+      const sid = this.sessionId;
+      att.loading = false; att.vault = true; att.uploading = true; att.upLoaded = 0; att.upTotal = file.size;
+      att.vaultStage = "upload";
+      try {
+        const init = await this.api("/media/upload/init", { method: "POST", body: JSON.stringify({
+          session_id: sid, name: att.name, mime: att.mime, size: file.size }) });
+        const mid = init.media_id, step = init.chunk_size || 8 * 1048576;
+        let off = 0, fails = 0;
+        while (off < file.size) {
+          if (!this.pendingAttachments.includes(att)) return;   // убрали из поля — бросаем
+          try {
+            const base = off;
+            const r = await this._vaultPut(mid, off, file.slice(off, off + step), (n) => { att.upLoaded = base + n; });
+            off = r.received; fails = 0; att.upLoaded = off;
+          } catch (e) {
+            if (e.received != null) { off = e.received; continue; }
+            if (e.status && e.status < 500 && e.status !== 408) throw e;
+            if (++fails > 6) throw e;
+            await new Promise((ok) => setTimeout(ok, Math.min(30000, 1000 * 2 ** fails)));
+            // Обрыв: спрашиваем, сколько дошло, и докачиваем с этого места.
+            try { off = (await this.api("/media/upload/" + mid)).received || 0; } catch (er) {}
+          }
+        }
+        const done = await this.api("/media/upload/" + mid + "/complete", { method: "POST" });
+        att.media_id = mid; att.duration_ms = done.duration_ms; att.vaultTokens = done.tokens;
+        att.uploading = false; att.vaultStage = "gcs"; att.gcsPct = 0;
+        await this._vaultWaitGcs(att);
+      } catch (e) {
+        att.uploading = false; att.error = true; att.vaultStage = "";
+        this.showToast("Не удалось загрузить «" + att.name + "»: " + (e.message || e));
+      }
+    },
+    // Копия в хранилище Google: «Отправить» ждёт её — модель получит файл ссылкой.
+    async _vaultWaitGcs(att) {
+      const until = Date.now() + 60 * 60 * 1000;
+      while (Date.now() < until && this.pendingAttachments.includes(att)) {
+        let st = null;
+        try { st = await this.api("/media/v/" + att.media_id + "/info"); } catch (e) {}
+        if (st) {
+          att.gcsPct = Math.round((st.gcs_progress || 0) * 100);
+          if (st.gcs_status === "ready") { att.vaultStage = "ready"; return; }
+          if (st.gcs_status === "failed") {
+            att.vaultStage = "failed";
+            this.showToast("Копия «" + att.name + "» в хранилище Google не удалась — модель файл не увидит. "
+              + (st.gcs_error || ""));
+            return;
+          }
+        }
+        await new Promise((ok) => setTimeout(ok, 2500));
+      }
+    },
+    vaultMediaUrl(mid) {
+      const q = this._authQuery();
+      return "/api/media/v/" + mid + (q ? "?" + q : "");
+    },
+    fmtDur(ms) {
+      if (!ms) return "";
+      const s = Math.round(ms / 1000), h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), sec = s % 60;
+      const p = (n) => String(n).padStart(2, "0");
+      return (h ? h + ":" + p(m) : m) + ":" + p(sec);
+    },
     // Кольцо загрузки: доля (0..1) и подпись «3,2 / 12,5 МБ».
     upFrac(a) {
       return a && a.upTotal ? Math.min(1, (a.upLoaded || 0) / a.upTotal) : 0;
@@ -5730,7 +5831,8 @@ createApp({
     // Файлы ещё грузятся в черновик — «Отправить» подождёт их (они уйдут ссылкой).
     _awaitDraftUploads() {
       return new Promise((resolve) => {
-        const check = () => (this.pendingAttachments.some((a) => a.uploading) ? setTimeout(check, 100) : resolve());
+        const check = () => (this.pendingAttachments.some((a) => a.uploading || a.vaultStage === "gcs")
+          ? setTimeout(check, 100) : resolve());
         check();
       });
     },
@@ -5879,7 +5981,7 @@ createApp({
     _dropBadAttachments() {
       const files = this._attFiles || {};
       this.pendingAttachments = this.pendingAttachments.filter(
-        (a) => (a.data || files[a.id] || this._attByRef(a)) && !a.error
+        (a) => (a.data || files[a.id] || this._attByRef(a) || a.media_id) && !a.error
       );
     },
     // Подписи блоков хвоста запроса для инспектора контекста.
@@ -6089,6 +6191,15 @@ createApp({
           const att = this.pendingAttachments[this.pendingAttachments.length - 1];
           try {
             const { blob, ext, mime } = await this._voiceToCompatible(src);
+            if (blob.size > 15 * 1048576) {
+              // Длинная запись (разговор на час) — через Media Vault: кусками и
+              // ссылкой, а не base64 в памяти браузера и в запросе (2.32.0).
+              const i = this.pendingAttachments.indexOf(att);
+              if (i >= 0) this.pendingAttachments.splice(i, 1);
+              const fname = (withSystem ? "Запись разговора." : "Голосовое сообщение.") + ext;
+              if (this.sessionId === recSid) this.addFiles([new File([blob], fname, { type: mime })]);
+              return;
+            }
             att.mime = mime;
             att.name = (withSystem ? "Запись разговора." : "Голосовое сообщение.") + ext;
             att.size = blob.size;
@@ -9064,7 +9175,7 @@ createApp({
               </svg>
             </span>
             <span class="att-name" :title="a.name || ''">
-              {{ a.error ? 'ошибка' : (a.name || (a.type==='audio' ? 'аудио' : 'файл')) }}<i v-if="a.uploading"> · {{ upLabel(a) }}</i><i v-else-if="a.size"> · {{ fmtSize(a.size) }}</i><i v-if="a.localOnly" title="Только на этом устройстве — в черновик чата не попал"> · 📱</i>
+              {{ a.error ? 'ошибка' : (a.name || (a.type==='audio' ? 'аудио' : 'файл')) }}<i v-if="a.uploading"> · {{ upLabel(a) }}</i><i v-else-if="a.vaultStage==='gcs'"> · в хранилище Google {{ a.gcsPct || 0 }}%</i><i v-else-if="a.size"> · {{ fmtSize(a.size) }}<template v-if="a.duration_ms"> · {{ fmtDur(a.duration_ms) }}</template><template v-if="a.vaultTokens"> · ≈{{ fmtTokens(a.vaultTokens) }} ток.</template></i><i v-if="a.vaultStage==='ready'" title="Модель получит файл ссылкой из хранилища Google"> · ☁</i><i v-if="a.vaultStage==='failed'" title="Копия в хранилище Google не удалась"> · ⚠ без копии</i><i v-if="a.localOnly" title="Только на этом устройстве — в черновик чата не попал"> · 📱</i>
             </span>
             <a href="#" class="att-x" @click.prevent="removeAttachment(i)" title="Убрать" :aria-label="'Убрать вложение ' + (a.name || '')">✕</a>
           </span>

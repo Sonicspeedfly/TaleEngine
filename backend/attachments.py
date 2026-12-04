@@ -27,13 +27,19 @@ async def store_attachments(db, message_id: int, attachments) -> list[dict]:
     """
     metas: list[dict] = []
     for a in attachments or []:
+        if isinstance(a, AttachmentIn) and a.media_id and a.vault_meta and a.vault_meta.get("media_id") == a.media_id:
+            # Файл Media Vault, проверенный _resolve_draft_refs: в сообщении — мета
+            # с media_id (сам файл на диске и в хранилище, не в базе).
+            metas.append({k: v for k, v in a.vault_meta.items() if k != "why"})
+            continue
         d = a if isinstance(a, dict) else a.model_dump()
         data = d.get("data") or ""
         if not data:
-            # Мета без данных приходит только из импорта. Чужой blob_id в ней —
-            # ссылка на ЧУЖОЙ файл этой базы (его отдали бы и в браузер, и модели
-            # ссылкой): такой id не принимаем, остаётся пометка о файле.
-            metas.append({k: v for k, v in d.items() if k not in ("data", "blob_id")})
+            # Мета без данных приходит только из импорта. Чужой blob_id или
+            # media_id в ней — ссылка на ЧУЖОЙ файл этой базы (его отдали бы и в
+            # браузер, и модели ссылкой): такой id не принимаем, остаётся пометка.
+            metas.append({k: v for k, v in d.items()
+                          if k not in ("data", "blob_id", "media_id", "uri", "ref_uri", "vault_meta")})
             continue
         blob = models.AttachmentBlob(message_id=message_id, data=data)
         db.add(blob)

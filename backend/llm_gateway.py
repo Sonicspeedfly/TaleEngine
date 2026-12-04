@@ -87,6 +87,16 @@ def _attachment_data_uri(att: AttachmentIn, default_mime: str) -> str:
 
 def _content_from_attachment(att: AttachmentIn) -> dict:
     """Превращает вложение в content-блок формата OpenAI/LiteLLM."""
+    if getattr(att, "media_id", None):
+        # Media Vault (2.32.0): большое видео/аудио — только ссылкой gs://
+        # из хранилища основного аккаунта, никогда base64.
+        if att.ref_uri:
+            from backend.media_refs import ref_block
+
+            return ref_block(att.ref_uri, att.mime or "video/mp4")
+        why = (att.vault_meta or {}).get("why") or "его копии в хранилище Google нет"
+        return {"type": "text", "text": f"[Файл «{att.name or 'файл'}» модели не передан: {why}. "
+                                        "Скажи об этом пользователю и не описывай файл по догадке.]"}
     kind = att.type
     mime = (att.mime or "").lower().split(";")[0].strip()
     # Старые записи: до появления типа "video" фронтенд помечал видео (и любые

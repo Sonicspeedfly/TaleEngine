@@ -252,6 +252,33 @@ class DraftFile(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
 
 
+class MediaItem(Base):
+    """
+    Файл Media Vault (2.32.0): большое видео или аудио на диске сервера (не
+    base64 в базе) и его копия в Google Cloud Storage основного аккаунта.
+    id — случайный, его видят модель (тег «Media Vault #…») и браузер.
+    """
+    __tablename__ = "media_items"
+
+    id: Mapped[str] = mapped_column(String(16), primary_key=True)
+    session_id: Mapped[int] = mapped_column(Integer, index=True)
+    owner_id: Mapped[int] = mapped_column(Integer, default=0)
+    kind: Mapped[str] = mapped_column(String(20), default="video")
+    mime: Mapped[str] = mapped_column(String(200), default="application/octet-stream")
+    name: Mapped[str] = mapped_column(String(300), default="файл")
+    size: Mapped[int] = mapped_column(Integer, default=0)
+    received: Mapped[int] = mapped_column(Integer, default=0)
+    path: Mapped[str] = mapped_column(Text, default="")
+    # receiving — идёт загрузка кусками; stored — файл собран на диске.
+    status: Mapped[str] = mapped_column(String(20), default="receiving")
+    duration_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # "" — ещё не начинали; uploading / ready / failed — копия в GCS.
+    gcs_status: Mapped[str] = mapped_column(String(20), default="")
+    gcs_uri: Mapped[str] = mapped_column(Text, default="")
+    gcs_error: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+
+
 class MediaRef(Base):
     """
     Ссылка на копию вложения в хранилище провайдера (см. backend/media_refs.py).

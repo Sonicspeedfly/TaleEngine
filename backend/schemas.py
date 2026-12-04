@@ -92,6 +92,14 @@ class AttachmentIn(BaseModel):
     # Файл уже лежит в черновике этого чата на сервере (2.20.0): вместо данных —
     # его id. Сервер берёт байты из черновика — второй загрузки нет.
     draft_fid: Optional[int] = None
+    # Файл Media Vault (2.32.0): большое видео/аудио уже на сервере и в
+    # хранилище Google — вместо данных его id. Сервер проверяет, что файл
+    # принадлежит этому чату, и подставляет ссылку gs:// сам.
+    media_id: Optional[str] = None
+    # Заполняет только сервер (после проверки media_id): присланное клиентом
+    # затирается в _resolve_draft_refs.
+    ref_uri: Optional[str] = None
+    vault_meta: Optional[dict] = None
 
 
 class CharacterBase(BaseModel):
