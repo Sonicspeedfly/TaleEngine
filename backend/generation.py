@@ -444,6 +444,12 @@ class GenerationManager:
         """
         job.buffer = ""
         job.thought = ""
+        # Картинки прошлой попытки в ответ не идут (готовую с теми же
+        # аргументами инструмент возьмёт из своего кэша бесплатно).
+        from backend import chat_tools
+
+        if chat_tools.current() is not None:
+            chat_tools.current().new_attempt()
         job.broadcast({"type": "fallback", "model": fb_model, "reason": str(primary_exc), "retry": retry})
         if retry:
             fparams = params   # та же модель и те же параметры

@@ -6304,7 +6304,8 @@ createApp({
     // весь контекст, картинка остаётся в её ответе и её можно обсуждать и править.
     // Старый отдельный запрос — только для группы или когда инструмент выключен.
     chatArtOn() {
-      return !!(this.params && this.params.image_tool !== false && !this.params.web_access && !this.currentIsGroup);
+      return !!(this.params && this.params.image_tool !== false && !this.params.web_access && !this.currentIsGroup
+        && !this.isMessengerChat);
     },
     async generateArt(mode) {
       this.artMenu = false;

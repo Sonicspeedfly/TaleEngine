@@ -875,7 +875,7 @@ async def stream_completion(
             media_refs.note_success(used, params, connection)
             return
         except Exception as exc:  # noqa: BLE001
-            if started:
+            if started or _tools_ran():
                 raise
             error = exc
 
@@ -896,7 +896,7 @@ async def stream_completion(
                 media_refs.note_success(used, params, connection)
                 return
             except Exception as exc:  # noqa: BLE001
-                if started:
+                if started or _tools_ran():
                     raise
                 error = exc
 
@@ -1022,6 +1022,14 @@ CONTEXT_NOTE_HEADER = ("[Служебный контекст движка для
                        "учитывай его и следуй его указаниям, но не пересказывай его]")
 
 
+def _tools_ran() -> bool:
+    """Инструмент чата уже отработал (картинка оплачена) — ход начат, повторять с нуля нельзя."""
+    from backend import chat_tools
+
+    tc = chat_tools.current()
+    return bool(tc is not None and tc.ran)
+
+
 def cache_friendly_messages(messages: list[dict]) -> list[dict]:
     """
     Хвост хода — подряд идущие system прямо перед последней репликой
@@ -1086,21 +1094,44 @@ async def _stream_once(
     tc = chat_tools.current() if kind == "chat" else None
     if tc is not None and params is not None and (params.web_access or not params.image_tool):
         tc = None   # поиск Google и свои инструменты вместе Gemini принимает не везде
-    msgs = messages
+    # Хвост хода сворачиваем ОДИН раз: раунды с инструментами дописываются
+    # после него, и начало запроса (кэш провайдера) у всех раундов одинаковое.
+    msgs = cache_friendly_messages(messages)
+    said = False      # в ответе уже есть текст
+    ran = False       # инструмент уже работал (картинка оплачена)
     for rnd in range(chat_tools.MAX_ROUNDS + 1):
         captured: list = []
+        round_text: list = []
         tools = tc.specs() if tc is not None and rnd < chat_tools.MAX_ROUNDS else None
-        async for token in _stream_attempt(msgs, params, connection, on_thought, kind, ref_mb, media,
-                                           tools=tools, captured=captured):
-            yield token
+        first = True
+        try:
+            async for token in _stream_attempt(msgs, params, connection, on_thought, kind, ref_mb, media,
+                                               tools=tools, captured=captured, round_text=round_text,
+                                               allow_empty=ran):
+                if first and ran and said:
+                    yield "\n\n"   # текст после картинки — новым абзацем
+                first = False
+                said = True
+                yield token
+        except Exception as exc:  # noqa: BLE001
+            if not ran:
+                raise
+            # Картинка уже нарисована и оплачена, а комментарий модели не дошёл
+            # (429, обрыв): ответ сохраняем с картинкой и честной пометкой.
+            logging.getLogger("aichat.llm").warning("После картинки модель не ответила: %s", exc)
+            yield ("\n\n" if said else "") + f"🎨 (картинка готова; комментарий модели не дошёл: {str(exc)[:200]})"
+            return
         if not captured:
+            if ran and not said:
+                yield "🎨"   # модель промолчала после картинки — ответ не пустой, картинка сохранится
             return
         if on_thought:
             try:   # пока рисуется картинка (десятки секунд), человек видит, что идёт
                 on_thought("\n🎨 Рисую картинку…\n")
             except Exception:  # noqa: BLE001
                 pass
-        msgs = list(msgs) + await tc.run(captured)
+        ran = True
+        msgs = list(msgs) + await tc.run(captured, "".join(round_text))
 
 
 async def _stream_attempt(
@@ -1113,6 +1144,8 @@ async def _stream_attempt(
     media=None,
     tools: list | None = None,
     captured: list | None = None,
+    round_text: list | None = None,
+    allow_empty: bool = False,
 ) -> AsyncGenerator[str, None]:
     """Один запрос к модели со стримом (см. stream_completion, _stream_once)."""
     call_kwargs: dict = {
@@ -1282,7 +1315,9 @@ async def _stream_attempt(
             usage_stats.record(kind, call_kwargs["model"], usage)
         if captured:
             entry["tool_calls"] = [c.get("name") for c in captured]
-        if not text and not captured:
+        if round_text is not None:
+            round_text.append(text)
+        if not text and not captured and not allow_empty:
             # Стрим завершился «успешно», но контента НЕТ. Молчать нельзя — иначе
             # пользователь видит «ничего» без объяснений. Диагноз ставим по
             # finish_reason: настраиваемый фильтр (лечится порогами), НЕотключаемый
@@ -1527,10 +1562,12 @@ async def generate_image_tool(prompt: str, refs: list, aspect: str, size: str, m
     персонаж) — через чат-модель картинок, соотношение — в тексте запроса.
     Возвращает data:URI (или URL).
     """
-    from backend.media_vault import assert_primary
+    from backend.media_vault import VaultError, _secondary_model, assert_primary
 
     conn = {**(connection or {}), "active_account": 0}   # пустой префикс — основной аккаунт
     model = assert_primary(model)
+    if _secondary_model(model, connection):
+        raise VaultError(f"«{model}» — модель второго аккаунта; картинки рисует только основной.")
     if not refs:
         kwargs: dict = {"prompt": prompt, "n": 1, "timeout": max(120, first_timeout([], conn)),
                         "extra_body": {"aspect_ratio": aspect, "image_size": size},

@@ -117,3 +117,85 @@ def test_pick_model_primary_only():
     assert chat_tools.pick_model("", {}) == chat_tools.DEFAULT_IMAGE_MODEL
     with pytest.raises(VaultError):
         chat_tools.pick_model("", {"image_model": "acc2/x-image"})
+
+
+class FailSecond(FakeLLM):
+    """1-й запрос — вызов инструмента, 2-й — падает (429 на тяжёлом запросе)."""
+
+    async def __call__(self, **kw):
+        if self.calls:
+            self.calls.append(kw)
+            raise Exception("RateLimitError: 429 Resource exhausted. Please try again later.")
+        return await super().__call__(**kw)
+
+
+def test_paid_image_is_not_redrawn_by_retries(client):
+    sid = _chat(client, "Повтор")
+    llm = FailSecond({"prompt": "cat"})
+    drawn = []
+
+    async def fake_img(**kw):
+        drawn.append(kw)
+        return SimpleNamespace(data=[{"b64_json": _png()}])
+
+    with patch("backend.llm_gateway.litellm.acompletion", new=llm), \
+            patch("backend.llm_gateway.litellm.aimage_generation", new=fake_img), \
+            patch("backend.llm_gateway.LIGHT_RETRY_MIN_TOKENS", 0), patch("backend.llm_gateway.LIGHT_RETRY_PAUSE", 0):
+        r = client.post(f"/api/sessions/{sid}/send", json={"content": "нарисуй кота"})
+        _wait_done(client, r.json()["job_id"])
+    assert len(drawn) == 1 and len(llm.calls) == 2   # ни облегчённого повтора, ни второй картинки
+    bot = [m for m in client.get(f"/api/sessions/{sid}/messages").json() if m["role"] == "assistant"][-1]
+    assert bot["attachments"][0]["type"] == "image" and "комментарий модели не дошёл" in bot["content"]
+
+
+class SilentAfter(FakeLLM):
+    async def __call__(self, **kw):
+        if self.calls:
+            self.calls.append(kw)
+
+            async def gen():
+                yield _chunk("")
+            return gen()
+        return await super().__call__(**kw)
+
+
+def test_silence_after_image_still_saves_it(client):
+    sid = _chat(client, "Молчун")
+    llm = SilentAfter({"prompt": "dog"})
+
+    async def fake_img(**kw):
+        return SimpleNamespace(data=[{"b64_json": _png()}])
+
+    with patch("backend.llm_gateway.litellm.acompletion", new=llm), \
+            patch("backend.llm_gateway.litellm.aimage_generation", new=fake_img):
+        r = client.post(f"/api/sessions/{sid}/send", json={"content": "нарисуй собаку"})
+        _wait_done(client, r.json()["job_id"])
+    bot = [m for m in client.get(f"/api/sessions/{sid}/messages").json() if m["role"] == "assistant"][-1]
+    assert bot["content"] == "🎨" and bot["attachments"][0]["type"] == "image"
+
+
+@pytest.mark.asyncio
+async def test_new_attempt_reuses_paid_image():
+    tc = chat_tools.ToolContext(session_id=1, connection={})
+    calls = []
+
+    async def fake_tool(prompt, refs, aspect, size, model, conn):
+        calls.append(prompt)
+        return "data:image/png;base64," + _png()
+    with patch("backend.llm_gateway.generate_image_tool", new=fake_tool):
+        call = {"id": "c", "name": "chat_generate_or_edit_image", "arguments": '{"prompt": "x"}'}
+        await tc.run([call])
+        tc.new_attempt()
+        assert tc.images == [] and not tc.ran
+        await tc.run([call])
+    assert len(calls) == 1 and len(tc.images) == 1
+
+
+def test_any_account_prefix_is_refused():
+    from backend.media_vault import VaultError
+
+    conn = {"accounts": [{"name": "Основной", "prefix": ""}, {"name": "Работа", "prefix": "work/"}],
+            "image_model": "nano-banana"}
+    assert chat_tools.pick_model("work/gemini-3-pro-image", conn) == "nano-banana"
+    with pytest.raises(VaultError):
+        chat_tools.pick_model("", {**conn, "image_model": "work/gemini-3-pro-image"})

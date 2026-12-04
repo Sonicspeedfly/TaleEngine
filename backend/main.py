@@ -102,6 +102,7 @@ from backend.database import AsyncSessionLocal, get_session, init_db
 from backend.generation import generation_manager
 from backend.horae_memory import build_context_from_db, messages_to_history_db
 from backend.llm_gateway import (
+    _attachment_data_uri,
     account_prefix,
     build_user_content,
     complete,
@@ -4108,7 +4109,8 @@ async def _start_user_turn(session_id, content, attachments, params, db, reply_t
     # задаче хода (она копирует его при создании) и снимается сразу после.
     tool_tok = chat_tools.bind(chat_tools.ToolContext(
         session_id=session_id, connection=connection,
-        current_images=[a.data for a in attachments or [] if a.type == "image" and (a.data or "").startswith("data:")]))
+        current_images=[_attachment_data_uri(a, a.mime or "image/png") for a in attachments or []
+                        if a.type == "image" and not a.media_id and a.data]))
     try:
         await generation_manager.start(
             job_id,

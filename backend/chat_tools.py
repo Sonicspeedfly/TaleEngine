@@ -92,12 +92,19 @@ class ToolContext:
     calls: list = field(default_factory=list)            # вызовы последнего раунда
     images: list = field(default_factory=list)           # нарисованное в этом ответе
     cache: dict = field(default_factory=dict)            # повтор хода не платит дважды
+    ran: bool = False                                    # в этой попытке уже работал инструмент
+
+    def new_attempt(self) -> None:
+        """Ход начинается заново (запасная модель, повтор): картинки прошлой попытки
+        в ответ не идут, но готовую с теми же аргументами возьмём из cache бесплатно."""
+        self.images, self.calls, self.ran = [], [], False
 
     def specs(self) -> list[dict]:
         return [IMAGE_TOOL]
 
-    async def run(self, calls: list[dict]) -> list[dict]:
+    async def run(self, calls: list[dict], text: str = "") -> list[dict]:
         """Выполнить вызовы: сообщения assistant(tool_calls) + tool + user с картинками."""
+        self.ran = True
         tool_calls = []
         for c in calls:
             tc = {"id": c["id"], "type": "function",
@@ -105,7 +112,9 @@ class ToolContext:
             if c.get("provider_specific_fields"):
                 tc["provider_specific_fields"] = c["provider_specific_fields"]
             tool_calls.append(tc)
-        out: list[dict] = [{"role": "assistant", "content": "", "tool_calls": tool_calls}]
+        # Текст, уже сказанный в этом раунде, — в сообщении ассистента: иначе
+        # модель не знает, что уже это сказала, и повторяется.
+        out: list[dict] = [{"role": "assistant", "content": text or "", "tool_calls": tool_calls}]
         shown: list = []
         for c in calls:
             res = await self._exec(c)
@@ -125,7 +134,11 @@ class ToolContext:
         name = call.get("name")
         key = f"{name}|{call.get('arguments')}"
         if key in self.cache:
-            return self.cache[key]
+            res = self.cache[key]
+            entry = res.get("entry")
+            if entry is not None and not any(e is entry for e in self.images):
+                self.images.append(entry)
+            return res
         try:
             args = json.loads(call.get("arguments") or "{}")
             if not isinstance(args, dict):
@@ -148,21 +161,24 @@ class ToolContext:
             return {"result": {"ok": False, "error": "Пустой prompt"}}
         aspect = args.get("aspect_ratio") if args.get("aspect_ratio") in ASPECTS else "1:1"
         size = args.get("image_size") if args.get("image_size") in SIZES else "1K"
-        model = pick_model(args.get("model"), self.connection)
         try:
+            model = pick_model(args.get("model"), self.connection)
             refs = await self._refs(args.get("reference_media_ids") or [])
             data = await llm_gateway.generate_image_tool(prompt, refs, aspect, size, model, self.connection)
+            if data.startswith("http"):
+                data = await _download(data)
         except Exception as exc:  # noqa: BLE001 — модель узнает причину и скажет человеку
             log.info("Картинка в чате не вышла: %s", exc)
             return {"result": {"ok": False, "error": str(exc)[:400]}}
         mime = data.split(";", 1)[0][5:] if data.startswith("data:") else "image/png"
         w, h = image_dims(data)
         gid = f"g{len(self.images) + 1}"
-        self.images.append({"data": data, "mime": mime, "name": f"Картинка {len(self.images) + 1}.png",
-                            "prompt": prompt, "aspect_ratio": aspect, "model": model, "w": w, "h": h})
+        entry = {"data": data, "mime": mime, "name": f"Картинка {len(self.images) + 1}.png",
+                 "prompt": prompt, "aspect_ratio": aspect, "model": model, "w": w, "h": h}
+        self.images.append(entry)
         return {"result": {"ok": True, "image_id": gid, "model": model, "aspect_ratio": aspect,
                            "size": f"{w}x{h}" if w else "", "references": len(refs)},
-                "image": data, "mime": mime}
+                "image": data, "mime": mime, "entry": entry}
 
     async def _refs(self, ids) -> list[str]:
         from backend import models
@@ -203,13 +219,34 @@ class ToolContext:
 
 
 def pick_model(requested, connection: dict | None) -> str:
-    """Модель картинок: названная моделью (если это модель картинок) или из настроек."""
-    from backend.media_vault import assert_primary
+    """
+    Модель картинок: названная моделью (если это модель картинок основного
+    аккаунта) или из настроек. Любой префикс аккаунта («acc2/», «work/»…) —
+    отказ: картинки рисует только основной аккаунт.
+    """
+    from backend.media_vault import VaultError, _secondary_model, assert_primary
 
     req = str(requested or "").strip()
-    if req and ("image" in req or "banana" in req or "imagen" in req) and not re.match(r"^acc\d+/", req):
+    if req and ("image" in req or "banana" in req or "imagen" in req) and not _secondary_model(req, connection):
         return assert_primary(req)
-    return assert_primary(str((connection or {}).get("image_model") or DEFAULT_IMAGE_MODEL).strip())
+    conf = str((connection or {}).get("image_model") or DEFAULT_IMAGE_MODEL).strip()
+    if _secondary_model(conf, connection):
+        raise VaultError(f"Модель картинок «{conf}» — второго аккаунта; картинки в чате рисует только основной. "
+                         "Укажите во вкладке «Подключение» модель картинок без префикса аккаунта.")
+    return assert_primary(conf)
+
+
+async def _download(url: str) -> str:
+    """Картинка пришла ссылкой — сохраняем саму картинку (ссылки протухают)."""
+    import httpx
+
+    async with httpx.AsyncClient(timeout=60, follow_redirects=True) as client:
+        r = await client.get(url)
+        r.raise_for_status()
+    mime = (r.headers.get("content-type") or "image/png").split(";")[0]
+    if not mime.startswith("image/"):
+        raise ValueError("По ссылке не картинка")
+    return f"data:{mime};base64," + base64.b64encode(r.content).decode()
 
 
 def image_dims(data: str) -> tuple[int, int]:
