@@ -39,6 +39,8 @@ DEFAULT_VEO = "veo-3.1-fast-generate-001"
 VEO_POLL_S = 8
 VEO_MAX_WAIT_S = 15 * 60
 DEFAULT_VEO_BUDGET_S = 24
+MAX_MUSIC_PER_TURN = 3
+_BILLED = "Задание, скорее всего, уже оплачено — НЕ повторяй его сама, скажи пользователю и спроси."
 LYRIA_MODEL = "lyria-002"
 
 _TOOLS = [
@@ -128,9 +130,16 @@ async def _run(args: list[str], timeout: float = 1800) -> str:
     proc = await asyncio.create_subprocess_exec(*args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
     try:
         _, err = await asyncio.wait_for(proc.communicate(), timeout)
-    except asyncio.TimeoutError:
-        proc.kill()
-        raise VaultError("ffmpeg работал слишком долго")
+    except BaseException as exc:  # таймаут, Stop, потолок хода — ffmpeg не должен жить дальше
+        if proc.returncode is None:
+            proc.kill()
+            try:
+                await asyncio.shield(proc.wait())
+            except BaseException:  # noqa: BLE001
+                pass
+        if isinstance(exc, asyncio.TimeoutError):
+            raise VaultError("ffmpeg работал слишком долго") from None
+        raise
     if proc.returncode != 0:
         raise VaultError("ffmpeg: " + err.decode(errors="replace")[-400:])
     return err.decode(errors="replace")
@@ -171,19 +180,36 @@ async def save_output(tc, path: str, name: str, kind: str, mime: str, *, show: b
     await asyncio.to_thread(os.replace, path, final)
     size = os.path.getsize(final)
     dur = await media_vault.probe_duration_ms(final)
-    uri = ""
-    if upload:
-        uri = await media_vault.put_file(final, f"te-vault/{mid}{os.path.splitext(final)[1]}", mime, name)
+    # Сначала строка в БД: файл уже оплачен (Veo, Lyria, ElevenLabs) — сбой
+    # выгрузки в Google не должен оставить его сиротой на диске.
     async with AsyncSessionLocal() as db:
         db.add(models.MediaItem(id=mid, session_id=tc.session_id, owner_id=0, kind=kind, mime=mime, name=name,
-                                size=size, received=size, path=final, status="stored", duration_ms=dur,
-                                gcs_status="ready" if uri else "", gcs_uri=uri))
+                                size=size, received=size, path=final, status="stored", duration_ms=dur))
         await db.commit()
     tc.vault_ids.add(mid)
     if show:
         tc.media.append(mid)
-    return {"media_id": mid, "name": name, "duration": media_vault.fmt_duration(dur),
-            "size_mb": round(size / 1048576, 1), "uri": uri, "mime": mime}
+    uri, warn = "", ""
+    if upload:
+        try:
+            uri = await media_vault.put_file(final, f"te-vault/{mid}{os.path.splitext(final)[1]}", mime, name)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            log.info("Студия: выгрузка %s не удалась: %s", mid, exc)
+            warn = (f"Файл сохранён у пользователя, но в хранилище Google не выгрузился ({str(exc)[:200]}) — "
+                    "посмотреть его сама ты сейчас не можешь. Не создавай заново.")
+        async with AsyncSessionLocal() as db:
+            row = await db.get(models.MediaItem, mid)
+            if row is not None:
+                row.gcs_status, row.gcs_uri = ("ready", uri) if uri else ("failed", "")
+                row.gcs_error = "" if uri else warn[:500]
+                await db.commit()
+    out = {"media_id": mid, "name": name, "duration": media_vault.fmt_duration(dur),
+           "size_mb": round(size / 1048576, 1), "uri": uri, "mime": mime}
+    if warn:
+        out["warning"] = warn
+    return out
 
 
 # ================================ инструменты ================================
@@ -267,20 +293,43 @@ async def _veo(tc, args: dict) -> dict:
         r = await client.post(base + "/videos", data=data, files=files, headers=headers)
         if r.status_code >= 300:
             raise VaultError(f"Veo не принял задание ({r.status_code}): {r.text[:300]}")
-        job = r.json()
-        vid = job.get("id")
-        waited = 0
+        try:
+            job = r.json()
+            vid = job.get("id")
+            if not vid:
+                raise ValueError("нет id задания")
+        except Exception as exc:  # noqa: BLE001
+            raise VaultError(f"Veo: непонятный ответ на задание ({exc}). {_BILLED}") from None
+        waited, bad = 0, 0
         while job.get("status") not in ("completed", "succeeded", "failed", "error"):
             if waited > VEO_MAX_WAIT_S:
-                raise VaultError("Veo не закончил ролик за 15 минут")
+                raise VaultError(f"Veo не закончил ролик за 15 минут (задание {vid}). {_BILLED}")
             await asyncio.sleep(VEO_POLL_S)
             waited += VEO_POLL_S
-            job = (await client.get(f"{base}/videos/{vid}", headers=headers)).json()
+            try:   # сбой одного опроса (502 прокси, обрыв) — не повод бросать оплаченное задание
+                resp = await client.get(f"{base}/videos/{vid}", headers=headers)
+                nxt = resp.json() if resp.status_code < 500 else None
+            except (httpx.HTTPError, ValueError):
+                nxt = None
+            if not isinstance(nxt, dict):
+                bad += 1
+                if bad > 10:
+                    raise VaultError(f"Veo: прокси не отвечает о задании {vid}. {_BILLED}")
+                continue
+            bad, job = 0, nxt
         if job.get("status") in ("failed", "error"):
             raise VaultError("Veo: " + json.dumps(job.get("error") or job, ensure_ascii=False)[:300])
-        content = await client.get(f"{base}/videos/{vid}/content", headers=headers)
-        if content.status_code >= 300 or not content.content:
-            raise VaultError(f"Veo: не скачать ролик ({content.status_code})")
+        content = None
+        for _ in range(3):
+            try:
+                content = await client.get(f"{base}/videos/{vid}/content", headers=headers)
+                if content.status_code < 300 and content.content:
+                    break
+            except httpx.HTTPError:
+                content = None
+            await asyncio.sleep(VEO_POLL_S)
+        if content is None or content.status_code >= 300 or not content.content:
+            raise VaultError(f"Veo: ролик готов, но не скачался (задание {vid}). {_BILLED}")
     tmp = os.path.join(media_vault.media_dir(), "tmp", f"veo-{uuid.uuid4().hex[:10]}.mp4")
     await asyncio.to_thread(lambda: open(tmp, "wb").write(content.content))
     out = await save_output(tc, tmp, _safe(args.get("shot_name") or "Veo", ".mp4"), "video", "video/mp4")
@@ -296,6 +345,9 @@ async def _music(tc, args: dict) -> dict:
 
     from backend import gcp_billing
 
+    tc.music_count = getattr(tc, "music_count", 0) + 1
+    if tc.music_count > MAX_MUSIC_PER_TURN:
+        raise VaultError(f"Лимит: не больше {MAX_MUSIC_PER_TURN} треков Lyria за ответ.")
     token, info = await gcp_billing.access_token("")
     project = media_vault.assert_primary(info.get("quota_project") or "")
     if not project:
@@ -387,27 +439,35 @@ def build_assembly(video: list, audio: list, master: str, target: float | None, 
             idx = len(video) + j
             lab = f"a{j}"
             ms = int(max(0.0, at) * 1000)
-            f.append(f"[{idx}:a]asetpts=PTS-STARTPTS,aresample=48000,adelay={ms}|{ms},volume={vol:.3f}[{lab}]")
+            f.append(f"[{idx}:a]asetpts=PTS-STARTPTS,aresample=48000,adelay={ms}:all=1,volume={vol:.3f}[{lab}]")
             (voices if role == "voice" else others).append((lab, role))
         music = [lab for lab, role in others if role == "music"]
         sfx = [lab for lab, role in others if role != "music"]
         if voices and music:
             vmix = "".join(f"[{v}]" for v, _ in voices)
-            f.append(f"{vmix}amix=inputs={len(voices)}:normalize=0,asplit=2[vk][vside]")
+            # Управляющий сигнал тянется тишиной (apad): иначе музыка обрывается с последней репликой.
+            f.append(f"{vmix}amix=inputs={len(voices)}:normalize=0:duration=longest,asplit=2[vk][vside0]")
+            f.append("[vside0]apad[vside]")
             mmix = "".join(f"[{m}]" for m in music)
-            f.append(f"{mmix}amix=inputs={len(music)}:normalize=0[mus]")
+            f.append(f"{mmix}amix=inputs={len(music)}:normalize=0:duration=longest[mus]")
             f.append("[mus][vside]sidechaincompress=threshold=0.03:ratio=8:attack=20:release=400[duck]")
             parts = ["[vk]", "[duck]"] + [f"[{s}]" for s in sfx]
         else:
             parts = [f"[{lab}]" for lab, _ in voices + others]
-        f.append(f"{''.join(parts)}amix=inputs={len(parts)}:normalize=0:duration=longest[aout]")
+        # Звук короче картинки — добиваем тишиной; длиннее — обрежет -t ниже.
+        f.append(f"{''.join(parts)}amix=inputs={len(parts)}:normalize=0:duration=longest,apad[aout]")
         amap = "aout"
     args += ["-filter_complex", ";".join(f), "-map", f"[{vout}]"]
     if amap:
         args += ["-map", f"[{amap}]", "-c:a", "aac", "-b:a", "192k"]
     args += ["-c:v", "libx264", "-preset", "veryfast", "-crf", "20" if height >= 1080 else "30"]
-    if target:
-        args += ["-t", f"{float(target):.3f}"]
+    # Длина ролика — по картинке (или меньше, если попросили): звук не тянет мастер дальше последнего кадра.
+    total = sum(b - a for _, a, b in video)
+    try:
+        want = float(target) if target else total
+    except (TypeError, ValueError):
+        want = total
+    args += ["-t", f"{max(0.1, min(want, total)):.3f}"]
     return args + ["-movflags", "+faststart", master]
 
 
@@ -448,20 +508,27 @@ async def _assemble(tc, args: dict) -> dict:
     qc = os.path.join(tmpdir, f"qc-{uuid.uuid4().hex[:10]}.mp4")
     target = args.get("target_duration_sec")
     crt = args.get("global_filter") == "crt"
-    await _run(build_assembly(video, audio, master, target, crt, 1080))
-    await _run([_ffmpeg(), "-hide_banner", "-loglevel", "error", "-y", "-i", master, "-vf", "scale=-2:480",
-                "-c:v", "libx264", "-preset", "veryfast", "-crf", "32", "-c:a", "aac", "-b:a", "64k", qc])
     name = _safe(args.get("output_name") or "Монтаж", ".mp4")
-    out = await save_output(tc, master, name, "video", "video/mp4", upload=False)
-    media_vault.start_gcs_upload(out["media_id"])
     try:
-        qc_uri = await media_vault.put_file(qc, f"te-vault/seg/qc-{out['media_id']}.mp4", "video/mp4", name)
-        asyncio.get_running_loop().create_task(media_vault.delete_later(qc_uri))
-    finally:
+        await _run(build_assembly(video, audio, master, target, crt, 1080))
+        await _run([_ffmpeg(), "-hide_banner", "-loglevel", "error", "-y", "-i", master, "-vf", "scale=-2:480",
+                    "-c:v", "libx264", "-preset", "veryfast", "-crf", "32", "-c:a", "aac", "-b:a", "64k", qc])
+        # Мастер — в Vault и в Google сразу: в следующих ходах модель его видит, а не только тег.
+        out = await save_output(tc, master, name, "video", "video/mp4")
+        qc_uri = ""
         try:
-            os.remove(qc)
-        except OSError:
-            pass
+            qc_uri = await media_vault.put_file(qc, f"te-vault/seg/qc-{out['media_id']}.mp4", "video/mp4", name)
+            asyncio.get_running_loop().create_task(media_vault.delete_later(qc_uri))
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 — монтаж у пользователя есть, проверить не выйдет
+            out["warning"] = f"Копия для проверки не выгрузилась ({str(exc)[:200]}) — монтаж сохранён у пользователя."
+    finally:
+        for p in (master, qc):   # мастер к этому времени уже в Vault (или сборка упала) — хвостов в tmp нет
+            try:
+                os.remove(p)
+            except OSError:
+                pass
     return {"result": {"ok": True, **{k: v for k, v in out.items() if k != "uri"}, "segments": len(video),
                        "audio_tracks": len(audio)},
             "segment": qc_uri, "mime": "video/mp4",

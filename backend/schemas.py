@@ -6,7 +6,7 @@ Pydantic-схемы (DTO) для валидации входящих/исход�
 """
 from typing import Any, Literal, Optional
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
 class GenerationParams(BaseModel):
@@ -87,6 +87,15 @@ class GenerationParams(BaseModel):
     studio: bool = False
     # Сколько секунд Veo можно снять за один ответ (дорого).
     studio_veo_seconds: int = Field(default=24, ge=0, le=600)
+
+    @field_validator("studio_veo_seconds", mode="before")
+    @classmethod
+    def _clamp_veo(cls, v):
+        """Пустое/дробное/большое из поля ввода не должно ломать отправку во всех чатах."""
+        try:
+            return max(0, min(600, round(float(v))))
+        except (TypeError, ValueError):
+            return 24
 
 
 class AttachmentIn(BaseModel):

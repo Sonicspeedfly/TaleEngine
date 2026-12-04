@@ -156,3 +156,75 @@ async def test_studio_tools_only_when_on(tc):
     assert "veo_generate_video" not in {t["function"]["name"] for t in tc.specs()}
     res = await tc._exec({"name": "veo_generate_video", "arguments": '{"shot_name":"a","prompt":"b"}'})
     assert res["result"]["ok"] is False and "Studio" in res["result"]["error"]
+
+
+@pytest.mark.asyncio
+async def test_upload_failure_keeps_paid_file(tc, tmp_path, monkeypatch):
+    """Сбой выгрузки в Google: оплаченный файл остаётся в Vault и в ответе, модель не переснимает."""
+    from backend import models
+    from backend.database import AsyncSessionLocal
+
+    async def broken_put(*a, **k):
+        raise media_vault.VaultError("Не знаю бакет основного аккаунта")
+    monkeypatch.setattr(media_vault, "put_file", broken_put)
+    src = tmp_path / "clip.mp4"
+    _ff("-f", "lavfi", "-i", "testsrc=size=320x240:rate=25:duration=1", str(src))
+    out = await studio.save_output(tc, str(src), "clip.mp4", "video", "video/mp4")
+    assert out["uri"] == "" and "Не создавай заново" in out["warning"] and out["media_id"] in tc.media
+    async with AsyncSessionLocal() as db:
+        row = await db.get(models.MediaItem, out["media_id"])
+    assert row.status == "stored" and row.gcs_status == "failed" and os.path.exists(row.path)
+
+
+@pytest.mark.asyncio
+async def test_ffmpeg_killed_on_cancel(tmp_path):
+    import asyncio
+
+    out = tmp_path / "long.mp4"
+    task = asyncio.ensure_future(studio._run(["ffmpeg", "-loglevel", "error", "-y", "-re", "-f", "lavfi", "-i",
+                                              "testsrc=duration=60", str(out)]))
+    await asyncio.sleep(1.0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    size = out.stat().st_size if out.exists() else 0
+    await asyncio.sleep(1.0)
+    assert (out.stat().st_size if out.exists() else 0) == size  # ffmpeg больше не пишет
+
+
+def test_assembly_length_follows_picture_and_music_survives_voice(tmp_path):
+    v, m, vo, o = (str(tmp_path / n) for n in ("v.mp4", "m.wav", "vo.wav", "o.mp4"))
+    _ff("-f", "lavfi", "-i", "testsrc=size=320x180:rate=25:duration=6", v)
+    _ff("-f", "lavfi", "-i", "sine=frequency=600:duration=30", m)
+    _ff("-f", "lavfi", "-i", "sine=frequency=300:duration=3", "-ac", "2", vo)
+    subprocess.run(studio.build_assembly([(v, 0, 6)], [(vo, 0, 3, 2, 1.0, "voice"), (m, 0, 30, 0, 0.6, "music")],
+                                         o, None, False, 180), check=True, timeout=120)
+    durs = {s["codec_type"]: s for s in _streams(o)}
+    assert set(durs) == {"video", "audio"} and 5.8 < _dur(o) < 6.3
+    tail = subprocess.run(["ffmpeg", "-hide_banner", "-ss", "5.2", "-i", o, "-t", "0.6", "-af", "volumedetect",
+                           "-f", "null", "-"], capture_output=True, text=True).stderr
+    mean = float(tail.split("mean_volume:")[1].split("dB")[0])
+    assert mean > -60  # музыка играет и после последней реплики
+
+
+@pytest.mark.asyncio
+async def test_stopped_turn_still_saves_studio_output(monkeypatch):
+    from backend import generation
+
+    tc = chat_tools.ToolContext(session_id=1, connection={}, studio=True)
+    tc.media.append("abc")
+    saved = {}
+
+    async def on_complete(sid, content, model=None):
+        saved["content"] = content
+        return 7
+    job = SimpleNamespace(buffer="", discard=False, session_id=1, model_used=None, job_id="j", stage="",
+                          save_error=None, message_id=None)
+    tok = chat_tools.bind(tc)
+    try:
+        mgr = generation.generation_manager
+        monkeypatch.setattr(mgr, "set_stage", lambda j, s: None, raising=False)
+        await mgr._save(job, on_complete)
+    finally:
+        chat_tools.unbind(tok)
+    assert saved.get("content") == "🎬"

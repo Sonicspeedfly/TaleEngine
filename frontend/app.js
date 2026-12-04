@@ -9830,7 +9830,8 @@ createApp({
           <label class="check"><input type="checkbox" v-model="params.image_tool" /> 🎨 Картинки по ходу разговора (модель сама рисует и правит)</label>
           <label class="check"><input type="checkbox" v-model="params.studio" /> 🎬 Veo Studio (ролики Veo, музыка Lyria, монтаж ffmpeg)</label>
           <label v-if="params.studio">Бюджет Veo на один ответ, секунд <span class="range-val">{{ params.studio_veo_seconds }}</span>
-            <input type="number" min="0" max="600" step="4" v-model.number="params.studio_veo_seconds" /></label>
+            <input type="number" min="0" max="600" step="4" v-model.number="params.studio_veo_seconds"
+              @change="params.studio_veo_seconds = Math.min(600, Math.max(0, Math.round(+params.studio_veo_seconds || 0)))" /></label>
           <p v-if="params.studio" class="muted" style="margin:2px 0 10px">В режиме студии модель видит все файлы Media Vault чата (записи OBS, диктофон, ролики), снимает планы Veo 3.1 (текст или картинка → видео), пишет музыку Lyria, размечает речь и паузы до миллисекунды и монтирует ffmpeg: точные отрезки, дорожки звука, приглушение музыки под голос, фильтр «CRT». Мастер 1080p — в ответе (скачать), копия 480p — модели на проверку. Всё — только основным аккаунтом. Veo дорогой: модель согласует план, а больше бюджета за ответ не снимет.</p>
           <p class="muted" style="margin:2px 0 10px">Попросите «нарисуй…», «поправь картинку: убери шипы», «тот же персонаж, но ночью» — модель сама составит промпт из разговора, нарисует моделью картинок основного аккаунта (соотношение сторон и размер — какие попросите), увидит результат и прокомментирует. Картинка остаётся в ответе. Генерация платная; с веб-поиском одновременно не работает.</p>
           <label class="check"><input type="checkbox" v-model="params.assistant_mode" /> 🎓 Режим ассистента — без отыгрыша</label>
