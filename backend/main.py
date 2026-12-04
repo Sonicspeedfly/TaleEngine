@@ -5695,6 +5695,16 @@ async def debug_log_clear(all: bool = False, user=Depends(current_user)):
     return {"ok": True, "removed": removed}
 
 
+@app.get("/api/usage/live")
+async def usage_live():
+    """
+    Живые окна лимитов (2.33.0): по каждой модели (с префиксом аккаунта) — вход
+    и выход за последние 60 с, запросы за минуту и за 5 часов, сколько 429,
+    через сколько секунд окно освободится, заголовки x-ratelimit от прокси.
+    """
+    return usage_stats.live_summary()
+
+
 @app.get("/api/usage")
 async def usage_get(days: int = 7, db: AsyncSession = Depends(get_session)):
     """

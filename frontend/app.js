@@ -432,6 +432,7 @@ createApp({
       // Замеры делаются на КЛИЕНТЕ: токенизатор провайдера браузеру недоступен,
       // поэтому скорость считается по приросту символов и честно подписана оценкой.
       ctxStats: null,          // отчёт инспектора: веса блоков, обрезка, память
+      liveUsage: null,         // 2.33.0: живые окна лимитов (60 с / 5 ч) по моделям
       ctxBusy: false,
       inspectorOpen: false,
       genStartAt: 0,           // момент отправки
@@ -977,6 +978,58 @@ createApp({
           || (s.preview || "").toLowerCase().includes(q)
           || (s.character_name || "").toLowerCase().includes(q);
       });
+    },
+
+    // ---------- Живые лимиты (2.33.0) ----------
+    // Модель этого чата с префиксом активного аккаунта — так её считает прокси.
+    hudModel() {
+      const conn = this.connection || {};
+      const m = (this.params && this.params.model) || conn.default_model || "";
+      const accs = conn.accounts || [];
+      const a = accs[Number(conn.active_account) || 0] || {};
+      const p = (a.prefix || "").trim();
+      return p && m && !accs.some((x) => x.prefix && m.startsWith(x.prefix)) ? p + m : m;
+    },
+    hud() {
+      const rows = (this.liveUsage && this.liveUsage.models) || [];
+      return rows.find((r) => r.model === this.hudModel) || null;
+    },
+    // Минутный лимит входа: из заголовков прокси, иначе ориентир Tier 1 Google
+    // (Pro/Carbon/Argon/Neon — 500 тыс., Flash/Hydrogen/Lite — 2 млн).
+    hudLimit() {
+      const h = (this.hud && this.hud.headers) || {};
+      if (Number(h["x-ratelimit-limit-tokens"])) return Number(h["x-ratelimit-limit-tokens"]);
+      const m = (this.hudModel || "").toLowerCase();
+      if (/flash|hydrogen|lite/.test(m)) return 2000000;
+      if (/carbon|argon|neon|pro/.test(m)) return 500000;
+      return 0;
+    },
+    // Оценка того, что добавит отправка: текст поля и файлы в нём.
+    composerEstimate() {
+      let t = Math.round((this.input || "").length / 3.5);
+      for (const a of this.pendingAttachments || []) {
+        if (a.vaultTokens) t += a.vaultTokens;
+        else if (a.type === "image") t += 1100;
+        else if (a.type === "audio") t += Math.round((a.size || 0) / 16000 * 32);
+        else if (a.type === "video") t += Math.round((a.size || 0) / 400000 * 280);
+      }
+      return t;
+    },
+    // Ход целиком: окно контекста + новое. Если вместе с уже потраченным за
+    // минуту выходит за лимит — предупреждаем до 429.
+    hudSendTokens() {
+      return ((this.ctxStats && this.ctxStats.total_tokens) || 0) + this.composerEstimate;
+    },
+    hudWarn() {
+      const lim = this.hudLimit;
+      if (!lim) return "";
+      const used = (this.hud && this.hud.itpm) || 0;
+      if (used + this.hudSendTokens > lim) {
+        const wait = this.hud && this.hud.decay_in ? " — подождите ~" + Math.ceil(this.hud.decay_in) + " с" : "";
+        return "ход ≈" + this.fmtTokens(this.hudSendTokens) + " + за минуту " + this.fmtTokens(used)
+          + " > лимита " + this.fmtTokens(lim) + wait;
+      }
+      return "";
     },
 
     // ---------- Приборы ----------
@@ -1897,6 +1950,9 @@ createApp({
     // конец хода, вкладка «Память», сохранение окна и конец задания памяти, и
     // запросы обгоняют друг друга. Поздний ответ старого запроса (или прежнего
     // чата) вернул бы монитору устаревшие числа — пишем только последний.
+    async loadLiveUsage() {
+      try { this.liveUsage = await this.api("/usage/live"); } catch (e) {}
+    },
     async loadCtxStats() {
       const sid = this.sessionId;
       const seq = (this._ctxSeq = (this._ctxSeq || 0) + 1);
@@ -7831,6 +7887,13 @@ createApp({
     fmtDay(iso) {
       return iso ? String(iso).slice(0, 10).split("-").reverse().join(".") : "";
     },
+    // Короткое число для полоски лимитов: 312000 -> «312к», 2000000 -> «2М».
+    fmtK(n) {
+      n = Number(n || 0);
+      if (n >= 1e6) return (n / 1e6).toFixed(n >= 1e7 ? 0 : 1).replace(/\.0$/, "") + "М";
+      if (n >= 1e3) return Math.round(n / 1e3) + "к";
+      return String(n);
+    },
     // Красивое число: 1234567 -> «1.23 млн», 45678 -> «45.7 тыс.»
     fmtTokens(n) {
       n = Number(n || 0);
@@ -8305,6 +8368,10 @@ createApp({
   },
 
   async mounted() {
+    // Живые лимиты: раз в 4 с, пока вкладка на виду и открыт чат (2.33.0).
+    this._hudTimer = setInterval(() => {
+      if (this.sessionId && document.visibilityState === "visible") this.loadLiveUsage();
+    }, 4000);
     // Черновик привязан к чату: смену чата ловим сразу (sync) — пока поле ещё
     // показывает прежний чат, — при любом способе переключения (см. _draftSwitch).
     this.$watch("sessionId", (nv, ov) => this._draftSwitch(ov, nv), { flush: "sync" });
@@ -9316,6 +9383,18 @@ createApp({
           <!-- Скорость и задержка: экран перестаёт выглядеть одинаково на второй
                секунде и на девяностой. Знак «≈» не декоративный: браузеру
                токенизатор провайдера недоступен, считаем по приросту символов. -->
+          <!-- Живые лимиты (2.33.0): вход/выход/запросы за 60 с этой модели,
+               запросы за 5 ч и сколько ждать освобождения. Красное — был 429
+               или следующий ход не влезет в минутный лимит. -->
+          <span class="tele-hud" :class="{ warn: hudWarn || (hud && hud.r429) }"
+                :title="'Модель ' + hudModel + ' за последнюю минуту: вход ' + ((hud && hud.itpm) || 0) + ', выход ' + ((hud && hud.otpm) || 0) + ', запросов ' + ((hud && hud.rpm) || 0) + '; за 5 часов запросов ' + ((hud && hud.req_5h) || 0) + (hudLimit ? '; лимит входа в минуту ≈ ' + hudLimit : '') + (hudWarn ? '. ' + hudWarn : '')">
+            <span>⏱ {{ fmtK((hud && hud.itpm) || 0) }}<template v-if="hudLimit">/{{ fmtK(hudLimit) }}</template> вх/мин</span>
+            <span class="hide-narrow">· {{ (hud && hud.rpm) || 0 }} запр/мин</span>
+            <span class="hide-narrow">· 5ч: {{ (hud && hud.req_5h) || 0 }}</span>
+            <span v-if="hud && hud.r429" class="tele-warn">· 429 ×{{ hud.r429 }}</span>
+            <span v-if="hud && hud.decay_in > 0 && (hud.r429 || hudWarn)">· сброс {{ Math.ceil(hud.decay_in) }} с</span>
+            <span v-if="composerEstimate" class="tele-sub">· отправка ≈{{ fmtK(composerEstimate) }}</span>
+          </span>
           <span v-if="streaming" class="tele-live" aria-hidden="true">
             <span v-if="!genFirstAt">думает {{ genElapsed.toFixed(1) }}с</span>
             <template v-else>
