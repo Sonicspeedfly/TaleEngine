@@ -1,136 +1,95 @@
 # TaleEngine
 
-> Ранее проект назывался «AiChat SSF». Внутренние идентификаторы, путь рабочей
-> папки и имя файла БД (`data/aichat.db`) пока сохраняют старое имя — это не влияет
-> на работу; постепенно переименуем.
+A self-hosted AI narrative and character engine with structured long-term memory, built by [CrystalCore Studio](https://taleengine.dev) for game studios, narrative designers and adult (18+) authors of interactive fiction.
 
-Самостоятельная, более стабильная и расширяемая альтернатива SillyTavern: «тонкий»
-веб-клиент + мощный Python-бэкенд, который берёт на себя всю работу с нейросетями,
-файлами, аудио и памятью. Один и тот же бэкенд обслуживает веб-интерфейс и
-Telegram-бота (бот работает **в том же процессе**, отдельный запускать не нужно).
+**Status:** beta. The web interface is currently in Russian. Website: [taleengine.dev](https://taleengine.dev) · Russian documentation: [README.ru.md](README.ru.md)
 
-```
-Браузер (Vue 3, без сборки)  ─┐
-                              ├─►  FastAPI  ──►  LiteLLM-прокси :4000  ──►  Gemini / OpenAI / …
-Telegram (aiogram, in-proc)  ─┘        │
-                                       └──►  SQLite (общая БД: персонажи, чаты, память Horae)
-```
+## Why
 
-**Стек:** FastAPI · WebSocket/SSE · LiteLLM · SQLAlchemy 2 (async) + SQLite · aiogram 3 ·
-Vue 3 (CDN, без сборки) · Pytest. **Node.js не нужен** — статику раздаёт сам бэкенд.
-Комментарии в коде — на русском, идентификаторы — английские.
+Long AI-driven stories lose facts. Yesterday turns into this morning, a discarded item comes back, a relationship flips. TaleEngine keeps those facts as state outside the chat log and hands the current state back to the model on every turn.
 
-## Возможности
+The model ends each reply with service tags describing what changed. The server strips them from the visible text, stores them per reply variant and recalculates the world state from the history, so editing, swiping or deleting a reply updates it.
 
-- 🎭 **Персонажи** (карточки в духе SillyTavern), импорт/экспорт PNG/JSON V2.
-- 💬 **Чаты**: свайпы, редактирование, регенерация, продолжение (⏩), ответы на сообщения.
-- 👥 **Групповые чаты** с несколькими персонажами и ИИ-режиссёром (🎬).
-- 🧠 **Память** — всё в одной вкладке: лорбук в духе World Info, активное окно,
-  мастер-снимок старой части чата и факты ([docs/HORAE.md](docs/HORAE.md)).
-- 🕰 **Хроника Horae** — перенос плагина Horae из SillyTavern: время сюжета с
-  относительными датами, место и память сцен, присутствующие и костюмы, предметы,
-  NPC, расположение, планы, отношения, настроение, хронология событий со
-  свёртками, вспоминание старых событий, свои таблицы и RPG; настройки — глобально,
-  на персонажа и на чат ([docs/HORAE_STATE.md](docs/HORAE_STATE.md)). Старую
-  историю сжимает что-то одно — мастер-снимок или свёртки Хроники, — и блоки
-  памяти в промпте не повторяют друг друга.
-- 🖼 **Арты** и мультимодальность: картинки, аудио (запись с микрофона), **видео**, **документы Word/PDF**; предпросмотр вложений (миниатюры, аудио/видеоплеер, лайтбокс).
-- 🧮 **LaTeX-формулы** в ответах (KaTeX): `$...$`, `$$...$$`, `\(...\)`, `\[...\]`.
-- 🕒 **Время**: метки времени сообщений; нейросеть видит текущее время пользователя (часовой пояс — настройка каждого чата).
-- 🛟 **Запасная модель**: при сбое основной ход автоматически (или кнопкой) повторяется резервной моделью.
-- 📋 **Канвас** (как в Gemini): двухоконный режим (чат слева, документ/код справа),
-  **контекстное редактирование выделенного фрагмента**, быстрые действия (сократить,
-  тон, комментарии, ревью, перевод кода), история версий (undo), экспорт в **Docx/PDF**.
-- 📥 **Импорт/экспорт чатов**: нативный формат (полная точность) + импорт из SillyTavern.
-- 🤝 **Аккаунты, друзья, шаринг чатов**, уведомления (опциональный режим).
-- 🔒 Три уровня доступа: код доступа · аккаунты · HTTP Basic Auth ([docs/SECURITY.md](docs/SECURITY.md)).
-- 🤖 **Telegram-бот**: общение, файлы/альбомы одним ходом, умная разбивка длинных ответов.
+## Features
 
-## Быстрый старт
+- **Horae chronicle, 13 state modules:** story time, scene memory, presence and costume, items, NPCs, affection, plans, relationships, mood, timeline with summaries, recall, custom tables, RPG
+- **More memory:** lorebook, long-term facts, and a character diary written in the first person and shared across that character's chats
+- **Chats:** swipes, editing, group scenes with an AI director, character cards (PNG/JSON V2), SillyTavern chat import
+- **Media:** images, audio, video, Word and PDF attachments; resumable chunked upload for large video and audio
+- **Studio mode:** Veo clips, Lyria music and ffmpeg assembly
+- **Voice:** ElevenLabs character voices
+- **Canvas:** side-by-side documents with version history and DOCX/PDF export
+- **Telegram bot** on the same database as the web client
+- **Accounts and access control:** access code, user accounts, HTTP Basic Auth
+- **Content settings:** adjustable provider safety thresholds, and your own global instructions added before every reply
 
-**Windows, локально:** дважды кликните [`start.bat`](start.bat) — он создаст `.venv`,
-поставит зависимости, выберет свободный порт, дождётся `/api/health` и откроет браузер.
-
-**Linux-сервер:** `./start.sh` (слушает `0.0.0.0:8000`; порт — через `PORT=...`).
-
-**Docker:** `docker compose up --build`.
-
-**Обновление:** `git pull` и снова `start.sh` / `start.bat`. Перед стартом сервера
-скрипт сам доставит изменившиеся зависимости, а если в новой версии изменилась схема
-базы — сделает копию в `data/backups/` (последние 5) и обновит базу.
-
-Настройки подключения к нейросети задаются прямо в интерфейсе (⚙ → «Подключение»),
-`.env` необязателен. Подробности — в [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md).
-
-## Документация
-
-| Документ | О чём |
-|----------|-------|
-| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Архитектура, потоки данных, жизненный цикл генерации |
-| [docs/BACKEND.md](docs/BACKEND.md) | Назначение каждого модуля `backend/` и ключевые функции |
-| [docs/API.md](docs/API.md) | Справочник REST / WebSocket / SSE эндпоинтов |
-| [docs/DATA_MODEL.md](docs/DATA_MODEL.md) | Таблицы БД (ORM-модели) и авто-миграции |
-| [docs/FRONTEND.md](docs/FRONTEND.md) | Устройство `frontend/app.js`, состояние, рендеринг |
-| [docs/IMPORT_EXPORT.md](docs/IMPORT_EXPORT.md) | Нативный формат чата, SillyTavern, карточки персонажей |
-| [docs/CANVAS.md](docs/CANVAS.md) | Канвас: двухоконный режим, inline-правка, быстрые действия, undo |
-| [docs/HORAE.md](docs/HORAE.md) | Подсистема памяти Horae |
-| [docs/HORAE_STATE.md](docs/HORAE_STATE.md) | Хроника Horae: состояние сюжета, теги, свёртки, вспоминание, таблицы, RPG |
-| [docs/TELEGRAM.md](docs/TELEGRAM.md) | Telegram-бот: доступ, файлы, разбивка ответов |
-| [docs/SECURITY.md](docs/SECURITY.md) | Режимы доступа и приватность данных |
-| [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) | Установка, запуск, тесты, соглашения, как добавить фичу |
-| [CHANGELOG.md](CHANGELOG.md) | История изменений по версиям |
-
-## Структура проекта
+## Architecture
 
 ```
-AiChat SSF/
-├─ start.bat / start.sh           # запуск без Docker (Windows / Linux)
-├─ reset_db.bat                   # очистка data/aichat.db
-├─ Dockerfile / docker-compose.yml
-├─ litellm.config.example.yaml    # пример конфига LiteLLM-прокси (Gemini/Vertex)
-├─ backend/                       # вся серверная логика (общая для веба и бота)
-│  ├─ main.py                     # FastAPI: REST + WebSocket + SSE + раздача UI + middleware
-│  ├─ config.py                   # настройки из .env (pydantic-settings)
-│  ├─ database.py                 # async SQLAlchemy + SQLite, init_db() + авто-миграции
-│  ├─ models.py                   # ORM-модели (единственный источник правды о БД)
-│  ├─ schemas.py                  # Pydantic DTO (GenerationParams, AttachmentIn, …)
-│  ├─ accounts.py                 # аккаунты: пароли, токены, scope по владельцу
-│  ├─ admin_service.py            # security/telegram настройки в app_settings (+ кэш)
-│  ├─ settings_service.py         # подключение к LiteLLM + опрос /v1/models
-│  ├─ llm_gateway.py              # шлюз к LiteLLM: роутинг, мультимодальность, safety
-│  ├─ generation.py               # фоновые генерации: стоп, буфер при обрыве связи
-│  ├─ horae_memory.py             # сборка контекста: память Horae + персона + Author's Note
-│  ├─ horae_state.py              # Хроника Horae: теги ответа → мета → состояние → блок промпта
-│  ├─ horae_engine.py / _tasks.py # Хроника: сервис БД / ИИ-задачи (анализ, скан, свёртки)
-│  ├─ horae_vector.py / _api.py   # Хроника: вспоминание событий / эндпоинты
-│  ├─ horae_time/_rpg/_tables/_prompts/_settings/_import.py  # время, RPG, таблицы, промпты, настройки, импорт
-│  ├─ horae_prompts_ru/           # русские промпты Horae по умолчанию
-│  ├─ horae_recall.py             # активное окно и атомарные факты долгой памяти
-│  ├─ hierarchical_memory.py      # ядро мастер-снимка: пакетная свёртка (только stdlib)
-│  ├─ memory_service.py           # мастер-снимок в БД: проходы, задания, статус, экспорт
-│  ├─ group_chat.py               # логика групповых чатов (режиссёр, очередь реплик)
-│  ├─ characters.py               # импорт/экспорт карточек SillyTavern (PNG/JSON, лорбук)
-│  ├─ chat_import.py              # импорт чатов SillyTavern (.jsonl, встроенные теги Horae)
-│  ├─ native_io.py                # нативный формат экспорта/импорта чатов AiChat
-│  ├─ document_service.py         # Word/PDF/текст → контент для нейросети
-│  ├─ telegram_runtime.py         # Telegram-бот внутри процесса (aiogram polling)
-│  ├─ telegram_format.py          # разбивка длинных ответов + Markdown → Telegram-HTML
-│  ├─ debug_log.py                # кольцевой буфер запросов к LLM (для 🐞 в UI)
-│  └─ requirements.txt
-├─ frontend/                      # тонкий клиент БЕЗ сборки (раздаётся бэкендом)
-│  ├─ index.html                  # подключает Vue / markdown-it / DOMPurify с CDN
-│  ├─ app.js                      # всё приложение (состояние + методы + шаблон-строка)
-│  ├─ horae.js                    # вкладка «Память» (Хроника) и строка Horae под ответом
-│  └─ styles.css                  # тёмная тема
-├─ tests/                         # Pytest с моками (без реальных вызовов к API)
-└─ data/                          # файл SQLite (создаётся при первом запуске)
+Web client (Vue 3, no build step) ─┐
+                                   ├─► FastAPI ──► LiteLLM proxy ──► Vertex AI (Gemini, Veo, Lyria) and others
+Telegram bot (aiogram) ────────────┘      │
+                                          ├──► ElevenLabs API
+                                          └──► SQLite (characters, chats, memory)
 ```
 
-## Тесты
+Model calls are made by the server. Google credentials live in the LiteLLM proxy configuration.
 
-```
-.venv\Scripts\python.exe -m pytest -q
+## Quick start
+
+You need Python 3.12 and a running [LiteLLM](https://docs.litellm.ai/) proxy. [`litellm.config.example.yaml`](litellm.config.example.yaml) shows a Vertex AI setup:
+
+```bash
+litellm --config config.yaml --port 4000
 ```
 
-Все вызовы к LLM замоканы — проверяются роутинг, сборка промптов с памятью Horae,
-импорт/экспорт, документы, форматирование для Telegram, аккаунты и сквозной путь по WebSocket.
+Then start TaleEngine.
+
+**Windows:** double-click `start.bat`.
+
+**Linux:**
+
+```bash
+./start.sh
+```
+
+**Docker** (the proxy runs on the host):
+
+```bash
+cp .env.example .env
+docker compose up --build
+```
+
+Open the app and set the proxy address in ⚙ → «Подключение» (Connection).
+
+`start.sh` listens on all network interfaces. Before exposing the server to the internet, turn on access control as described in [docs/SECURITY.md](docs/SECURITY.md).
+
+## Content and provider policies
+
+TaleEngine is for adults aged 18 and over. Sexual content involving minors and non-consensual depictions of real people are prohibited.
+
+Provider safety settings for chat are enabled by default on new installations and can be changed by the installation owner. Non-adjustable provider filters always apply. Whoever runs an installation is responsible for following the usage policies of every model and voice provider it connects to.
+
+## Documentation
+
+The documents below are in Russian: [architecture](docs/ARCHITECTURE.md), [API](docs/API.md), [data model](docs/DATA_MODEL.md), [memory](docs/HORAE_STATE.md), [security](docs/SECURITY.md), [development](docs/DEVELOPMENT.md), [changelog](CHANGELOG.md).
+
+## Tests
+
+```bash
+python -m pytest -q
+```
+
+LLM calls are mocked.
+
+## Credits
+
+The Horae chronicle is a server-side port of [SillyTavern-Horae](https://github.com/SenriYuki/SillyTavern-Horae) by SenriYuki.
+
+## License
+
+[Apache-2.0](LICENSE), Copyright 2026 CrystalCore Studio / Alisher Umarov. SillyTavern-Horae publishes no license of its own, so this grant does not extend to material derived from it.
+
+## Contact
+
+founder@taleengine.dev · support@taleengine.dev

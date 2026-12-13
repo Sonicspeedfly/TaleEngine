@@ -10,13 +10,13 @@ import asyncio
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from backend import censorship
+from backend import safety_policy
 
 
 # ---------- Пороги ----------
 def test_default_preset_turns_every_category_off():
-    got = censorship.safety_settings("off")
-    assert len(got) == len(censorship.SAFETY_CATEGORIES)
+    got = safety_policy.safety_settings("off")
+    assert len(got) == len(safety_policy.SAFETY_CATEGORIES)
     assert {s["threshold"] for s in got} == {"OFF"}
     # Гражданская добропорядочность тоже снимается — её часто забывают.
     assert any(s["category"] == "HARM_CATEGORY_CIVIC_INTEGRITY" for s in got)
@@ -24,12 +24,12 @@ def test_default_preset_turns_every_category_off():
 
 def test_provider_preset_sends_nothing():
     """«Решает провайдер» = не передавать safety_settings вовсе."""
-    assert censorship.safety_settings("provider") == []
+    assert safety_policy.safety_settings("provider") == []
 
 
 def test_overrides_win_over_preset():
     """Душит одна категория — её порог можно поднять, не трогая остальные."""
-    got = censorship.safety_settings(
+    got = safety_policy.safety_settings(
         "off", {"HARM_CATEGORY_DANGEROUS_CONTENT": "BLOCK_ONLY_HIGH"}
     )
     by_cat = {s["category"]: s["threshold"] for s in got}
@@ -39,14 +39,14 @@ def test_overrides_win_over_preset():
 
 def test_override_can_drop_single_category():
     """Пустой порог у категории = не передавать именно её."""
-    got = censorship.safety_settings("off", {"HARM_CATEGORY_HATE_SPEECH": ""})
+    got = safety_policy.safety_settings("off", {"HARM_CATEGORY_HATE_SPEECH": ""})
     assert all(s["category"] != "HARM_CATEGORY_HATE_SPEECH" for s in got)
-    assert len(got) == len(censorship.SAFETY_CATEGORIES) - 1
+    assert len(got) == len(safety_policy.SAFETY_CATEGORIES) - 1
 
 
 def test_unknown_preset_falls_back_to_off():
     """Мусор в настройке не должен молча возвращать фильтры провайдера."""
-    assert {s["threshold"] for s in censorship.safety_settings("абракадабра")} == {"OFF"}
+    assert {s["threshold"] for s in safety_policy.safety_settings("абракадабра")} == {"OFF"}
 
 
 # ---------- Диагностика блокировок ----------
@@ -55,7 +55,7 @@ def test_non_configurable_block_says_settings_wont_help():
     PROHIBITED_CONTENT порогами НЕ снимается. Пользователь должен это узнать,
     а не крутить Zero-Censorship впустую.
     """
-    msg = censorship.explain_block("PROHIBITED_CONTENT", safety_off=True)
+    msg = safety_policy.explain_block("PROHIBITED_CONTENT", safety_off=True)
     assert "НЕотключаемый" in msg
     assert "НЕ помогут" in msg
     assert "PROHIBITED_CONTENT" in msg  # техническая строка на месте
@@ -63,8 +63,8 @@ def test_non_configurable_block_says_settings_wont_help():
 
 def test_recitation_and_spii_have_own_advice():
     """У каждого неотключаемого фильтра свой осмысленный совет, не общий."""
-    rec = censorship.explain_block("RECITATION")
-    spii = censorship.explain_block("SPII")
+    rec = safety_policy.explain_block("RECITATION")
+    spii = safety_policy.explain_block("SPII")
     assert "авторским правом" in rec and "своими словами" in rec
     assert "персональные данные" in spii
     assert rec != spii
@@ -72,19 +72,19 @@ def test_recitation_and_spii_have_own_advice():
 
 def test_configurable_block_suggests_turning_filters_off():
     """Фильтры включены и сработали — предлагаем то, что реально поможет."""
-    msg = censorship.explain_block("SAFETY", safety_off=False)
+    msg = safety_policy.explain_block("SAFETY", safety_off=False)
     assert "НАСТРАИВАЕМЫЙ" in msg
-    assert "Zero-Censorship" in msg
+    assert "Фильтрация контента" in msg
 
 
 def test_configurable_block_when_already_off_points_elsewhere():
     """Фильтры уже сняты — не советуем «снять фильтры» ещё раз."""
-    msg = censorship.explain_block("SAFETY", safety_off=True)
+    msg = safety_policy.explain_block("SAFETY", safety_off=True)
     assert "уже сняты" in msg
 
 
 def test_length_block_blames_reasoning_budget():
-    msg = censorship.explain_block("MAX_TOKENS", thought_len=9000, max_tokens=1024)
+    msg = safety_policy.explain_block("MAX_TOKENS", thought_len=9000, max_tokens=1024)
     assert "Лимит длины" in msg
     assert "Размышления съели" in msg
 
@@ -94,21 +94,21 @@ def test_reasoning_conflict_is_warned_about():
     Ловушка: включённые вручную размышления возвращают цензуру Gemini даже при
     пороге OFF. Сам пользователь этой связи не увидит — предупреждаем явно.
     """
-    assert censorship.reasoning_conflict("high", safety_off=True)
-    assert not censorship.reasoning_conflict("disable", safety_off=True)
-    assert not censorship.reasoning_conflict("", safety_off=True)
-    assert not censorship.reasoning_conflict("high", safety_off=False)
+    assert safety_policy.reasoning_conflict("high", safety_off=True)
+    assert not safety_policy.reasoning_conflict("disable", safety_off=True)
+    assert not safety_policy.reasoning_conflict("", safety_off=True)
+    assert not safety_policy.reasoning_conflict("high", safety_off=False)
 
-    msg = censorship.explain_block("SAFETY", safety_off=True, reasoning="high")
+    msg = safety_policy.explain_block("SAFETY", safety_off=True, reasoning="high")
     assert "размышления" in msg and "собственную модерацию" in msg
 
 
 # ---------- Глобальные инструкции ----------
 def test_jailbreak_block_respects_switch():
-    assert censorship.jailbreak_block({"enabled": False, "text": "мой текст"}) == ""
-    assert censorship.jailbreak_block({"enabled": True, "text": "  мой текст  "}) == "мой текст"
-    assert censorship.jailbreak_block(None) == ""
-    assert censorship.jailbreak_block({"enabled": True}) == ""
+    assert safety_policy.jailbreak_block({"enabled": False, "text": "мой текст"}) == ""
+    assert safety_policy.jailbreak_block({"enabled": True, "text": "  мой текст  "}) == "мой текст"
+    assert safety_policy.jailbreak_block(None) == ""
+    assert safety_policy.jailbreak_block({"enabled": True}) == ""
 
 
 def test_global_instructions_go_to_the_very_end_of_context():
@@ -138,7 +138,7 @@ def test_global_instructions_load_is_crash_proof():
         async def get(self, *a, **k):
             raise RuntimeError("БД недоступна")
 
-    assert asyncio.run(censorship.load_global_instructions(_Boom())) == ""
+    assert asyncio.run(safety_policy.load_global_instructions(_Boom())) == ""
 
 
 # ---------- Проброс порогов в реальный запрос ----------

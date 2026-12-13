@@ -424,7 +424,7 @@ async def build_group_messages(
     if phi:
         messages.append({"role": "system", "content": phi})
     # Глобальные инструкции обхода — общие для всех персонажей, поверх карточки.
-    from backend.censorship import load_global_instructions
+    from backend.safety_policy import load_global_instructions
 
     gi = await load_global_instructions(db)
     if gi:

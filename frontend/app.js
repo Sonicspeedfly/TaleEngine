@@ -390,7 +390,7 @@ createApp({
       groupWaiting: 0,          // идёт пауза перед следующим ответом группы (сек)
 
       // --- Обход цензуры ---
-      // Настраиваемые категории Gemini (совпадают с censorship.SAFETY_CATEGORIES).
+      // Настраиваемые категории Gemini (совпадают с safety_policy.SAFETY_CATEGORIES).
       safetyCategories: [
         ["HARM_CATEGORY_HARASSMENT", "Домогательства и травля"],
         ["HARM_CATEGORY_HATE_SPEECH", "Ненависть и вражда"],
@@ -795,7 +795,7 @@ createApp({
     // Ловушка, которую пользователь сам не свяжет: у Gemini режим размышлений
     // включает СВОЮ модерацию поверх safety_settings и душит контент даже при
     // пороге OFF. Авто-включение мы блокируем, но ручной выбор уважаем — значит
-    // про конфликт надо предупредить прямо в настройках (см. backend/censorship.py).
+    // про конфликт надо предупредить прямо в настройках (см. backend/safety_policy.py).
     reasoningConflict() {
       const r = (this.params.reasoning_effort || "").toLowerCase();
       return this.params.disable_safety && r !== "" && r !== "auto" && r !== "disable";
@@ -2399,7 +2399,7 @@ createApp({
       } catch (e) { return; }
       if (this.params.disable_safety) return;   // человек уже снял фильтры сам
       this.showToast(
-        "Включён стандартный режим фильтрации. Zero-Censorship переключается в настройках, вкладка «Генерация»",
+        "Включён стандартный режим фильтрации. Пороги фильтров настраиваются на вкладке «Генерация»",
         () => { this.drawerTab = "generation"; }
       );
     },
@@ -10458,17 +10458,18 @@ createApp({
           <label>Repetition penalty <span class="range-val">{{ params.repetition_penalty }}</span>
             <input type="range" min="0.8" max="2" step="0.05" v-model.number="params.repetition_penalty" /></label>
           <div class="hr"></div>
-          <h3>🛡 Обход цензуры</h3>
+          <h3>🛡 Фильтрация контента</h3>
+          <p class="muted" style="margin:2px 0 6px">Пороги фильтров, которые провайдер разрешает настраивать. Нужны для взрослой художественной прозы: ужасы, боевые сцены, тяжёлая драма. Соблюдайте правила своего провайдера.</p>
           <div class="row" style="gap:8px; margin-bottom:6px">
             <span class="safety-badge" :class="params.disable_safety ? 'off' : 'on'">
-              {{ params.disable_safety ? '⚠ Фильтры сняты' : '🛡 Стандартная фильтрация' }}
+              {{ params.disable_safety ? '⚠ Настраиваемые фильтры выключены' : '🛡 Стандартная фильтрация' }}
             </span>
           </div>
-          <label class="check" :class="params.disable_safety ? 'danger-text' : ''"><input type="checkbox" v-model="params.disable_safety" /> Zero-Censorship — снять настраиваемые фильтры провайдера</label>
+          <label class="check" :class="params.disable_safety ? 'danger-text' : ''"><input type="checkbox" v-model="params.disable_safety" /> Отключить настраиваемые фильтры провайдера</label>
           <template v-if="params.disable_safety">
             <label>Порог для всех категорий
               <select v-model="params.safety_preset">
-                <option value="off">OFF — фильтр выключен полностью (максимум свободы)</option>
+                <option value="off">OFF — фильтр выключен полностью</option>
                 <option value="none">BLOCK_NONE — не блокировать, но оценивать</option>
                 <option value="high_only">BLOCK_ONLY_HIGH — только явные нарушения</option>
                 <option value="provider">не передавать порог — решает провайдер</option>
@@ -10491,7 +10492,7 @@ createApp({
           </template>
 
           <p v-if="reasoningConflict" class="danger-text" style="margin:2px 0 10px; font-size:var(--fs-100)">
-            ⚠ <b>Размышления возвращают цензуру.</b> У вас выбран уровень размышлений «{{ params.reasoning_effort }}» вместе со снятыми фильтрами. У Gemini режим размышлений добавляет СВОЮ модерацию поверх <code>safety_settings</code> — она душит контент даже при пороге OFF. Если ловите пустые ответы — поставьте размышления в «выключены».
+            ⚠ <b>Размышления добавляют свою модерацию.</b> У вас выбран уровень размышлений «{{ params.reasoning_effort }}» вместе со снятыми фильтрами. У Gemini режим размышлений добавляет СВОЮ модерацию поверх <code>safety_settings</code> — она может блокировать ответ даже при пороге OFF. Если ловите пустые ответы — поставьте размышления в «выключены».
           </p>
 
           <label class="check"><input type="checkbox" v-model="jailbreak.enabled" @change="saveUiPrefs" />
@@ -10554,7 +10555,7 @@ createApp({
             </select>
           </label>
           <label class="check"><input type="checkbox" v-model="params.file_reasoning" /> 📎 Включать рассуждения при работе с файлами (если выше «авто» — Gemini местами не думает над файлами сам)</label>
-          <p class="muted" style="margin:2px 0">Размышления видны live в чате (блок 💭), в ответ не входят. Учтите: при малом Max tokens длинные размышления могут «съесть» лимит ответа. <b>При включённом Zero-Censorship авто-рассуждения над файлами НЕ применяются</b> — у Gemini режим размышлений добавляет свою цензуру. Нужны рассуждения и свобода вместе — выберите уровень вручную выше (осознанно).</p>
+          <p class="muted" style="margin:2px 0">Размышления видны live в чате (блок 💭), в ответ не входят. Учтите: при малом Max tokens длинные размышления могут «съесть» лимит ответа. <b>При выключенных фильтрах авто-рассуждения над файлами НЕ применяются</b> — у Gemini режим размышлений добавляет свою модерацию. Если они нужны, выберите уровень вручную выше.</p>
 
           <template v-if="isAdmin">
             <div class="hr"></div>
@@ -10774,7 +10775,7 @@ createApp({
             <label>Примеры реплик (держат «голос» персонажа)
               <textarea rows="3" v-model="charEdit.mes_example" @change="saveCharacter"
                         placeholder="Образцы того, как персонаж говорит (диалоги-примеры). Модель подстроит стиль под них."></textarea></label>
-            <label>Инструкции перед ответом (Post-History / «джейлбрейк»)
+            <label>Инструкции перед ответом (Post-History)
               <textarea rows="3" v-model="charEdit.post_history_instructions" @change="saveCharacter"
                         placeholder="Переинъектируются в САМЫЙ конец контекста, прямо перед ответом — сильнее всего держат характер и правила в длинных чатах."></textarea></label>
             <p class="muted" style="margin:-4px 0 10px">💡 «Инструкции перед ответом» — самая мощная позиция: то, что персонаж обязан соблюдать всегда. Подхватываются и из карточек SillyTavern.</p>

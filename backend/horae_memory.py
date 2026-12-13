@@ -1672,7 +1672,7 @@ async def build_context_from_db(
     # Глобальные инструкции обхода (общие для всех персонажей) — грузим здесь,
     # чтобы они применялись во ВСЕХ режимах: веб, Telegram, регенерация, retry.
     if not global_instructions:
-        from backend.censorship import load_global_instructions
+        from backend.safety_policy import load_global_instructions
 
         global_instructions = await load_global_instructions(session_db)
 

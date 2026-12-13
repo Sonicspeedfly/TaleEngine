@@ -18,7 +18,7 @@ from typing import AsyncGenerator, Optional
 
 import litellm
 
-from backend import censorship, debug_log, media_refs, usage_stats
+from backend import debug_log, media_refs, safety_policy, usage_stats
 from backend.config import settings
 from backend.schemas import AttachmentIn, GenerationParams
 
@@ -45,8 +45,8 @@ logging.getLogger("litellm").setLevel(logging.ERROR)
 # тогда как BLOCK_NONE лишь «не блокировать, но оценивать». Для Gemini 2.5/3 "OFF"
 # и так дефолт. Ставим явно на ВСЕ настраиваемые категории (в т.ч. CIVIC_INTEGRITY).
 # Останутся только неотключаемые фильтры Google (PROHIBITED_CONTENT, SPII,
-# BLOCKLIST, RECITATION) — их не снимает никакой порог, см. backend/censorship.py.
-GEMINI_SAFETY_OFF = censorship.safety_settings("off")
+# BLOCKLIST, RECITATION) — их не снимает никакой порог, см. backend/safety_policy.py.
+GEMINI_SAFETY_OFF = safety_policy.safety_settings("off")
 
 
 def split_base64(data: str | None, default_mime: str = "") -> tuple[str, str]:
@@ -1305,7 +1305,7 @@ async def _stream_attempt(
     if safety_off:
         preset = (params.safety_preset if params else "") or "off"
         overrides = (params.safety_overrides if params else None) or None
-        settings_list = censorship.safety_settings(preset, overrides)
+        settings_list = safety_policy.safety_settings(preset, overrides)
         if settings_list:
             call_kwargs["safety_settings"] = settings_list
 
@@ -1419,7 +1419,7 @@ async def _stream_attempt(
             # finish_reason: настраиваемый фильтр (лечится порогами), НЕотключаемый
             # фильтр Google (порогами НЕ лечится) или исчерпанный лимит ответа —
             # это принципиально разные случаи с разными действиями.
-            msg = censorship.explain_block(
+            msg = safety_policy.explain_block(
                 finish_reason,
                 thought_len=thought_len,
                 safety_off=safety_off,

@@ -986,9 +986,9 @@ _KIND_BY_CLASS = {
     "ContentPolicyViolationError": "blocked",
 }
 # Пустой стрим llm_gateway превращает в RuntimeError с текстом
-# censorship.explain_block, где последняя строка — «Технически: ПУСТОЙ ответ,
+# safety_policy.explain_block, где последняя строка — «Технически: ПУСТОЙ ответ,
 # finish_reason=…». Список блокировок — как _CONFIGURABLE/_NON_CONFIGURABLE в
-# censorship: повторять заблокированный запрос бессмысленно, фильтр ответит
+# safety_policy: повторять заблокированный запрос бессмысленно, фильтр ответит
 # тем же.
 _FINISH_REASON_RE = re.compile(r"finish_reason=([A-Za-z_]+)")
 _BLOCK_REASONS = frozenset({
