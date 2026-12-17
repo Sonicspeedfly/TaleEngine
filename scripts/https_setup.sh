@@ -36,10 +36,14 @@ ask() {
   local a; read -r -p "$1 [y/N] " a
   [[ "$a" =~ ^[YyДд] ]]
 }
+ask_always() {   # то же, но YES=1 его не отвечает (публикация без защиты входа)
+  local a; read -r -p "$1 [y/N] " a
+  [[ "$a" =~ ^[YyДд] ]]
+}
 https_ok() {   # 0 — домен отвечает по HTTPS с проверенным сертификатом
   local code
   code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 15 "https://$1/" 2>/dev/null) || return 1
-  [[ "$code" =~ ^(200|301|302|401)$ ]]
+  [[ "$code" =~ ^[1-4][0-9][0-9]$ ]]   # сертификат проверил сам curl; любой ответ приложения — ок
 }
 
 [ "$(id -u)" = 0 ] || die "Нужен root: sudo bash $0"
@@ -65,6 +69,10 @@ if [ -z "$MODE" ] && command -v docker >/dev/null \
 fi
 command -v pm2 >/dev/null && { echo "   pm2:"; pm2 ls 2>/dev/null | sed 's/^/   /' | head -15; }
 [ -n "$MODE" ] || die "Не нашёл TaleEngine (ни сервиса «$SERVICE», ни контейнера). Укажите: SERVICE=имя sudo bash $0"
+if [ -z "$PORT" ] && [ "$MODE" = docker ]; then
+  PORT=$(docker ps --format '{{.Names}} {{.Ports}}' | grep -i -E 'tale|backend' \
+    | grep -oE ':[0-9]+->' | head -1 | tr -dc '0-9')
+fi
 if [ -z "$PORT" ]; then
   PORT=$(grep -oE -- '--port[= ]+[0-9]+' <<< "${EXEC_LINE:-}" | grep -oE '[0-9]+' | head -1)
 fi
@@ -92,7 +100,9 @@ if [ -z "$ST" ]; then
   warn "TaleEngine не ответил на 127.0.0.1:$PORT — проверьте порт (PORT=...)."
   ask "Продолжить всё равно?" || exit 1
 else
-  read -r ACC CODE REG < <(python3 -c 'import json,sys; s=json.loads(sys.argv[1]); print(int(bool(s.get("accounts_enabled"))), int(bool(s.get("access_required"))), int(bool(s.get("registration_open"))))' "$ST")
+  PARSED=$(python3 -c 'import json,sys; s=json.loads(sys.argv[1]); print(int(bool(s.get("accounts_enabled"))), int(bool(s.get("access_required"))), int(bool(s.get("registration_open"))))' "$ST" 2>/dev/null) \
+    || die "На 127.0.0.1:$PORT отвечает не TaleEngine (или старая версия). Обновите (git pull) или укажите PORT=..."
+  read -r ACC CODE REG <<< "$PARSED"
   if [ "$ACC" = 1 ]; then
     ok "Вход: режим аккаунтов (логин/пароль)."
     [ "$REG" = 1 ] && warn "Регистрация ОТКРЫТА — любой заведёт аккаунт. Закройте: ⚙ → Админ → «Открытая регистрация»."
@@ -102,7 +112,7 @@ else
     warn "ВХОД В TaleEngine ОТКРЫТ: ни аккаунтов, ни кода доступа. Кто угодно в интернете сможет"
     warn "писать моделям за ваш счёт. Включите до публикации: ⚙ → Админ → «Безопасность» →"
     warn "«Режим аккаунтов» (или «Код доступа»), либо ACCESS_CODE=... в $REPO/.env."
-    ask "Всё равно публиковать без защиты входа?" || die "Остановился. Включите защиту входа и запустите снова."
+    ask_always "Всё равно публиковать без защиты входа?" || die "Остановился. Включите защиту входа и запустите снова."
   fi
 fi
 
@@ -118,7 +128,9 @@ fi
 if [ "$USE" = caddy ]; then
   if ! command -v caddy >/dev/null; then
     echo "   Ставлю Caddy (официальный репозиторий)…"
-    apt-get install -y debian-keyring debian-archive-keyring apt-transport-https curl gnupg >/dev/null
+    apt-get update >/dev/null || die "apt-get update не прошёл"
+    apt-get install -y debian-keyring debian-archive-keyring apt-transport-https curl gnupg >/dev/null \
+      || die "Не установились пакеты для репозитория Caddy"
     curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/gpg.key' \
       | gpg --dearmor --yes -o /usr/share/keyrings/caddy-stable-archive-keyring.gpg
     curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt' > /etc/apt/sources.list.d/caddy-stable.list
@@ -157,24 +169,33 @@ $SITES {
 }
 EOF
   CF=/etc/caddy/Caddyfile
+  BAK=""
   if [ -f "$CF" ] && grep -q 'import /etc/caddy/taleengine.caddy' "$CF"; then
     :
   elif [ ! -s "$CF" ] || grep -q 'root \* /usr/share/caddy' "$CF"; then
-    [ -f "$CF" ] && cp "$CF" "$CF.bak-$(date +%Y%m%d-%H%M%S)"
+    [ -f "$CF" ] && { BAK="$CF.bak-$(date +%Y%m%d-%H%M%S)"; cp "$CF" "$BAK"; }
     printf 'import /etc/caddy/taleengine.caddy\n' > "$CF"     # стандартная заглушка Caddy — заменяем
   else
-    cp "$CF" "$CF.bak-$(date +%Y%m%d-%H%M%S)"
+    BAK="$CF.bak-$(date +%Y%m%d-%H%M%S)"; cp "$CF" "$BAK"
     printf '\nimport /etc/caddy/taleengine.caddy\n' >> "$CF"  # чужие сайты остаются как были
   fi
-  caddy validate --config "$CF" --adapter caddyfile >/dev/null 2>&1 \
-    || { caddy validate --config "$CF" --adapter caddyfile; die "Caddyfile с ошибкой (копия старого — $CF.bak-*)"; }
+  if ! caddy validate --config "$CF" --adapter caddyfile >/dev/null 2>&1; then
+    caddy validate --config "$CF" --adapter caddyfile 2>&1 | tail -5
+    if [ -n "$BAK" ]; then cp "$BAK" "$CF"; else rm -f "$CF"; fi
+    rm -f "$SITE"
+    die "Caddyfile с ошибкой — вернул прежний, другие сайты Caddy не тронуты."
+  fi
   systemctl enable caddy >/dev/null 2>&1
   systemctl restart caddy || die "Caddy не запустился: journalctl -u caddy -n 50"
   ok "Caddy настроен: $SITE"
 else
   command -v certbot >/dev/null || apt-get install -y certbot python3-certbot-nginx >/dev/null
-  NG=/etc/nginx/sites-available/taleengine
-  cat > "$NG" <<EOF
+  if [ -d /etc/nginx/sites-enabled ] && grep -rq 'sites-enabled' /etc/nginx/nginx.conf; then
+    NG=/etc/nginx/sites-available/taleengine; LINK=/etc/nginx/sites-enabled/taleengine
+  else
+    NG=/etc/nginx/conf.d/taleengine.conf; LINK=""   # nginx с nginx.org: sites-* нет
+  fi
+  cat > "$NG" <<EOF || die "Не записал $NG"
 # TaleEngine — создано scripts/https_setup.sh (сертификат добавит certbot --nginx).
 map \$http_upgrade \$te_connection { default upgrade; '' close; }
 server {
@@ -196,14 +217,13 @@ server {
         proxy_buffering off;
         proxy_cache off;
         proxy_request_buffering off;
-        add_header X-Accel-Buffering no;
         proxy_read_timeout 600s;
         proxy_send_timeout 600s;
     }
 }
 EOF
-  ln -sf "$NG" /etc/nginx/sites-enabled/taleengine
-  nginx -t || die "nginx -t не прошёл — файл $NG"
+  [ -n "$LINK" ] && { ln -sf "$NG" "$LINK" || die "Не создал $LINK"; }
+  nginx -t || { rm -f "$NG" ${LINK:+"$LINK"}; die "nginx -t не прошёл — убрал $NG, nginx как был"; }
   systemctl reload nginx
   CB_D=(); for d in "${DOMS[@]}"; do CB_D+=(-d "$d"); done
   certbot --nginx "${CB_D[@]}" --non-interactive --agree-tos --register-unsafely-without-email --redirect \
@@ -220,40 +240,48 @@ done
 
 # ==================== 3. бэкенд только на 127.0.0.1 ====================
 b "3. Бэкенд TaleEngine — только 127.0.0.1:$PORT"
-ENVF="$REPO/.env"
+WD=""
+[ "$MODE" = systemd ] && WD=$(systemctl show -p WorkingDirectory --value "$SERVICE" 2>/dev/null)
+ENVF="${WD:-$REPO}/.env"
 if [ -f "$ENVF" ]; then
   cp "$ENVF" "$ENVF.bak-$(date +%Y%m%d-%H%M%S)"
   ORIGINS=$(printf 'https://%s,' "${DOMS[@]}"); ORIGINS="${ORIGINS%,}"
   if grep -q '^CORS_ORIGINS=' "$ENVF"; then sed -i "s#^CORS_ORIGINS=.*#CORS_ORIGINS=$ORIGINS#" "$ENVF"
   else printf '\nCORS_ORIGINS=%s\n' "$ORIGINS" >> "$ENVF"; fi
-  grep -q '^HOST=' "$ENVF" && sed -i 's/^HOST=.*/HOST=127.0.0.1/' "$ENVF"
   ok "$ENVF: CORS_ORIGINS=$ORIGINS"
 fi
 
 if [ "$MODE" = systemd ]; then
   DROP=/etc/systemd/system/$SERVICE.service.d
   mkdir -p "$DROP"
+  # Файл окружения подключается ПОСЛЕДНИМ (zz-…): его HOST сильнее и
+  # Environment=, и .env/EnvironmentFile самого сервиса, и override.conf.
+  printf 'HOST=127.0.0.1\nFORWARDED_ALLOW_IPS=127.0.0.1\n' > "$DROP/https-loopback.env"
   {
     echo "# создано scripts/https_setup.sh: снаружи — только через HTTPS-прокси"
     echo "[Service]"
-    echo "Environment=HOST=127.0.0.1"
-    echo "Environment=FORWARDED_ALLOW_IPS=127.0.0.1"
+    echo "EnvironmentFile=$DROP/https-loopback.env"
     if grep -qE -- '--host[= ]' <<< "${EXEC_LINE:-}"; then
       echo "ExecStart="
-      echo "ExecStart=$(sed -E 's/--host[= ]+[^ ]+/--host 127.0.0.1/' <<< "$EXEC_LINE")"
+      echo "ExecStart=$(sed -E "s/--host[= ]+[^ \"']+/--host 127.0.0.1/" <<< "$EXEC_LINE")"
     fi
-  } > "$DROP/10-https-loopback.conf"
+  } > "$DROP/zz-https-loopback.conf"
+  rm -f "$DROP/10-https-loopback.conf"
   systemctl daemon-reload
   systemctl restart "$SERVICE"
-  for _ in $(seq 1 30); do curl -s --max-time 3 "http://127.0.0.1:$PORT/api/health" >/dev/null && break; sleep 2; done
+  # До 3 минут: после git pull start.sh может доставлять зависимости.
+  for _ in $(seq 1 90); do curl -s --max-time 3 "http://127.0.0.1:$PORT/api/health" >/dev/null && break; sleep 2; done
   BIND=$(ss -ltnH "sport = :$PORT" | awk '{print $4}')
   echo "   Слушает: $BIND"
   if grep -qvE '^(127\.0\.0\.1|\[::1\]):' <<< "$BIND" || ! https_ok "${DOMS[0]}"; then
     warn "После перевода на 127.0.0.1 что-то не так — откатываю."
-    rm -f "$DROP/10-https-loopback.conf"; systemctl daemon-reload; systemctl restart "$SERVICE"
+    rm -f "$DROP/zz-https-loopback.conf" "$DROP/https-loopback.env"; systemctl daemon-reload; systemctl restart "$SERVICE"
     die "Откатил. Пришлите вывод: systemctl cat $SERVICE; ss -ltnp | grep $PORT"
   fi
   ok "Бэкенд слушает только 127.0.0.1:$PORT"
+  # Всё в фоне и само после перезагрузки сервера. «systemctl restart $SERVICE»
+  # работает как раньше: настройка 127.0.0.1 лежит в drop-in и подхватывается.
+  systemctl enable "$SERVICE" >/dev/null 2>&1 && ok "Автозапуск $SERVICE после перезагрузки — включён"
 else
   warn "Docker: в docker-compose.yml поменяйте ports на \"127.0.0.1:$PORT:8000\" и выполните docker compose up -d."
   warn "Docker обходит ufw — без этой правки порт $PORT останется открыт наружу."
@@ -262,8 +290,16 @@ fi
 # ============================== 4. файрвол ==============================
 b "4. Файрвол: SSH, 80/tcp, 443/tcp, 443/udp"
 command -v ufw >/dev/null || apt-get install -y ufw >/dev/null
-SSHP=$(ss -ltnpH 2>/dev/null | grep '"sshd"' | awk '{print $4}' | sed 's/.*://' | sort -u)
-SSHP=$(printf '22\n%s\n' "$SSHP" | sort -un | tr '\n' ' ')
+# Порты SSH — отовсюду, где их видно (на Ubuntu 24.04 сокет держит systemd, а не sshd).
+CUR=$(ss -tnpH state established 2>/dev/null | grep -E '"sshd(-session)?"' | awk '{print $3}' | sed 's/.*://' | sort -u)
+SSHP=$( { echo 22
+          ss -ltnpH 2>/dev/null | grep '"sshd"' | awk '{print $4}' | sed 's/.*://'
+          sshd -T 2>/dev/null | awk '$1=="port"{print $2}'
+          systemctl show ssh.socket -p Listen --value 2>/dev/null | grep -oE ':?[0-9]+ ' | tr -dc '0-9\n '
+          echo "$CUR"; } | tr ' ' '\n' | grep -E '^[0-9]+$' | sort -un | tr '\n' ' ')
+for p in $CUR; do
+  grep -qw "$p" <<< "$SSHP" || die "Текущая SSH-сессия на порту $p, его нет в списке — файрвол не включаю."
+done
 echo "   Снаружи останутся открыты: SSH ($SSHP), 80/tcp, 443/tcp, 443/udp."
 echo "   Закроются (слушают не только localhost):"
 ss -tulnH 2>/dev/null | awk '{print $1, $5}' | grep -vE ' (127\.|\[::1\]|\[::ffff:127\.)' \
@@ -273,6 +309,11 @@ if ask "Включить файрвол с этими правилами?"; then
   for p in $SSHP; do ufw allow "$p/tcp" >/dev/null; done
   ufw allow 80/tcp >/dev/null; ufw allow 443/tcp >/dev/null; ufw allow 443/udp >/dev/null
   ufw delete allow "$PORT/tcp" >/dev/null 2>&1; ufw delete allow "$PORT" >/dev/null 2>&1
+  if [ "$MODE" = docker ]; then
+    # Контейнер ходит к LiteLLM на хосте (host.docker.internal:4000) — это входящий трафик хоста.
+    ufw allow from 172.16.0.0/12 to any port 4000 proto tcp >/dev/null
+    warn "Порты, опубликованные Docker (ports: в compose), ufw НЕ закрывает — проверьте их отдельно."
+  fi
   ufw default deny incoming >/dev/null; ufw default allow outgoing >/dev/null
   ufw --force enable >/dev/null
   ok "ufw включён:"; ufw status | sed 's/^/   /'
@@ -284,7 +325,7 @@ fi
 b "5. Проверка"
 for d in "${DOMS[@]}"; do
   echo "--- curl -I https://$d"
-  curl -sSI --max-time 15 "https://$d/" | head -12
+  curl -sS -o /dev/null -D - --max-time 15 "https://$d/" | head -12
   echo | openssl s_client -connect "$d:443" -servername "$d" 2>/dev/null \
     | openssl x509 -noout -issuer -enddate 2>/dev/null | sed 's/^/   /'
 done
