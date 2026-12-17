@@ -39,6 +39,10 @@ def default_security() -> dict:
         "access_code": "",
         "admin_password": "",
         "accounts_enabled": False,
+        # Регистрация новых аккаунтов (2.43.0): закрыта, пока админ её не
+        # откроет. Первый пользователь (будущий админ) регистрируется всегда.
+        # Иначе любой бот из интернета заводил аккаунт и тратил баланс моделей.
+        "registration_open": False,
         "basic_auth": _default_basic_auth(),
     }
 
@@ -135,6 +139,8 @@ async def set_security(db, data: dict) -> dict:
             cur[k] = str(data[k])
     if "accounts_enabled" in data and data["accounts_enabled"] is not None:
         cur["accounts_enabled"] = bool(data["accounts_enabled"])
+    if "registration_open" in data and data["registration_open"] is not None:
+        cur["registration_open"] = bool(data["registration_open"])
     if isinstance(data.get("basic_auth"), dict):
         ba = dict(cur.get("basic_auth") or _default_basic_auth())
         incoming = data["basic_auth"]
