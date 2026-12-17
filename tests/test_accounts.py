@@ -93,3 +93,19 @@ def test_accounts_full_flow(client):
         assert not any(f["username"] == "acc_user2" for f in client.get("/api/friends", headers=ah).json()["friends"])
     finally:
         client.put("/api/admin/security", json={"accounts_enabled": False}, headers=ah)
+
+
+def test_registration_closed_after_first_user(client):
+    """2.43.0: после первого пользователя регистрация — только если админ её открыл."""
+    from backend import admin_service
+
+    client.post("/api/auth/register", json={"username": "reg_first", "password": "pw"})
+    client.put("/api/admin/security", json={"registration_open": False})
+    try:
+        assert client.get("/api/auth/status").json()["registration_open"] is False
+        r = client.post("/api/auth/register", json={"username": "reg_bot", "password": "pw"})
+        assert r.status_code == 403 and "закрыта" in r.json()["detail"]
+        assert admin_service.default_security()["registration_open"] is False
+    finally:
+        client.put("/api/admin/security", json={"registration_open": True})
+    assert client.post("/api/auth/register", json={"username": "reg_ok", "password": "pw"}).status_code == 200

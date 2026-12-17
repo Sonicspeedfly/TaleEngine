@@ -10,6 +10,11 @@
     python run.py --host 0.0.0.0 --port 8042
     HOST=127.0.0.1 PORT=9000 python run.py
 
+За HTTPS-прокси (Caddy/nginx на этом же сервере, scripts/https_setup.sh) —
+HOST=127.0.0.1: снаружи сервер виден только через прокси. Заголовки
+X-Forwarded-For / X-Forwarded-Proto принимаются только от адресов из
+FORWARDED_ALLOW_IPS (по умолчанию 127.0.0.1 — сам прокси).
+
 (Вложения и без того уходят по HTTP — см. /api/sessions/{id}/send, — но так лимит
 не мешает и любым другим большим сообщениям по WebSocket.)
 """
@@ -29,6 +34,10 @@ def main() -> None:
         host=args.host,
         port=args.port,
         ws_max_size=None,  # без ЛИМИТА на размер кадра WebSocket
+        # Реальный адрес и схема клиента — из заголовков прокси, но только от
+        # доверенного прокси (иначе любой подделал бы X-Forwarded-For).
+        proxy_headers=True,
+        forwarded_allow_ips=os.environ.get("FORWARDED_ALLOW_IPS", "127.0.0.1"),
     )
 
 
