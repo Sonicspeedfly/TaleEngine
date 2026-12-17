@@ -10,7 +10,7 @@
     python run.py --host 0.0.0.0 --port 8042
     HOST=127.0.0.1 PORT=9000 python run.py
 
-За HTTPS-прокси (Caddy/nginx на этом же сервере, scripts/https_setup.sh) —
+За HTTPS-прокси (Caddy/nginx на этом же сервере) —
 HOST=127.0.0.1: снаружи сервер виден только через прокси. Заголовки
 X-Forwarded-For / X-Forwarded-Proto принимаются только от адресов из
 FORWARDED_ALLOW_IPS (по умолчанию 127.0.0.1 — сам прокси).
