@@ -5475,11 +5475,14 @@ async def session_active_job(
 async def auth_status(db: AsyncSession = Depends(get_session)):
     """Открытый эндпоинт: режим доступа и нужно ли что-то вводить на входе."""
     sec = admin_service.security_cache()
+    users_exist = (await accounts.count_users(db)) > 0
     return {
         "access_required": bool(sec.get("access_code")),
         "admin_set": bool(sec.get("admin_password")),
         "accounts_enabled": bool(sec.get("accounts_enabled")),
-        "users_exist": (await accounts.count_users(db)) > 0,
+        "users_exist": users_exist,
+        # Регистрация: первый (будущий админ) — всегда, дальше — если админ открыл.
+        "registration_open": not users_exist or bool(sec.get("registration_open")),
     }
 
 
@@ -5494,6 +5497,11 @@ async def auth_register(payload: dict, db: AsyncSession = Depends(get_session)):
     password = payload.get("password") or ""
     if not username or not password:
         raise HTTPException(400, "Нужны логин и пароль")
+    # Открытая регистрация — это открытый доступ к моделям за ваш счёт: новые
+    # аккаунты — только когда админ включил «Открытую регистрацию» (2.43.0).
+    # Первый пользователь (будущий админ) регистрируется всегда.
+    if (await accounts.count_users(db)) > 0 and not admin_service.security_cache().get("registration_open"):
+        raise HTTPException(403, "Регистрация закрыта — попросите администратора её открыть")
     if await accounts.username_taken(db, username):
         raise HTTPException(409, "Такой логин уже занят")
     user = await accounts.register(db, username, password)
@@ -6153,6 +6161,12 @@ app.include_router(user_memory.build_router(current_user))
 app.include_router(diary.build_router(current_user))
 app.include_router(direct.build_router(current_user, are_friends=_are_friends,
                                        can_access_session=_can_access_session))
+
+
+@app.get("/robots.txt", include_in_schema=False)
+async def robots_txt():
+    """Приватный инстанс: поисковикам — ничего (2.43.0; прокси добавляет и X-Robots-Tag)."""
+    return Response("User-agent: *\nDisallow: /\n", media_type="text/plain")
 
 
 if _frontend_dir.exists():
