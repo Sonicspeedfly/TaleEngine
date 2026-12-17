@@ -8298,6 +8298,7 @@ createApp({
     // в tablist фокусируема только выбранная вкладка, и без переноса фокус
     // остался бы на кнопке, только что ушедшей из табуляции.
     setAuthTab(tab, moveFocus) {
+      if (tab === "register" && this.authStatus.registration_open === false) tab = "login";   // регистрация закрыта
       this.authTab = tab;
       this.accessError = "";
       if (!moveFocus) return;
@@ -9160,7 +9161,7 @@ createApp({
                 @click="setAuthTab('login')"
                 @keydown.left.prevent="setAuthTab('register', true)"
                 @keydown.right.prevent="setAuthTab('register', true)">Вход</button>
-        <button type="button" ref="gateTabRegister" id="gate-tab-register" role="tab"
+        <button v-if="authStatus.registration_open !== false" type="button" ref="gateTabRegister" id="gate-tab-register" role="tab"
                 aria-controls="gate-panel" :aria-selected="authTab==='register' ? 'true' : 'false'"
                 :tabindex="authTab==='register' ? 0 : -1"
                 :class="authTab==='register'?'btn-primary':''" style="flex:1"
@@ -11443,7 +11444,8 @@ createApp({
                  :title="envLocked.admin_password ? 'Значение приходит из переменной ADMIN_PASSWORD' : ''" />
         </label>
         <label class="check"><input type="checkbox" v-model="adminSec.accounts_enabled" /> Режим аккаунтов (вход по логину/паролю, у каждого свои приватные данные)</label>
-        <p class="muted">В режиме аккаунтов первый зарегистрированный — администратор. Код доступа не используется.</p>
+        <label v-if="adminSec.accounts_enabled" class="check"><input type="checkbox" v-model="adminSec.registration_open" /> Открытая регистрация (любой, кто откроет адрес, может завести аккаунт и пользоваться моделями)</label>
+        <p class="muted">В режиме аккаунтов первый зарегистрированный — администратор. Код доступа не используется. Новые аккаунты — только пока открыта регистрация: позовите человека, откройте её на минуту и закройте.</p>
 
         <div class="hr"></div>
         <h4>HTTP Basic Auth (защита браузером) 🔒</h4>
