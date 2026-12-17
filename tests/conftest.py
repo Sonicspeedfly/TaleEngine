@@ -50,4 +50,7 @@ def client():
     from backend.main import app
 
     with TestClient(app) as c:
+        # Тесты заводят по нескольку аккаунтов: регистрацию открываем здесь
+        # (по умолчанию она закрыта после первого пользователя, 2.43.0).
+        c.put("/api/admin/security", json={"registration_open": True})
         yield c
