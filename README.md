@@ -1,6 +1,6 @@
 # TaleEngine
 
-A self-hosted AI narrative and character engine with structured long-term memory, built by [CrystalCore Studio](https://taleengine.dev) for game studios, narrative designers and adult (18+) authors of interactive fiction.
+A self-hosted AI narrative and character engine with structured long-term memory, built by [CrystalCore Studio](https://taleengine.dev) for game studios, narrative designers and authors of interactive fiction.
 
 **Status:** beta. The web interface is currently in Russian. Website: [taleengine.dev](https://taleengine.dev) · Russian documentation: [README.ru.md](README.ru.md)
 
