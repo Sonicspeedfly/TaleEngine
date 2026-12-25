@@ -92,7 +92,7 @@ def test_voice_message_end_to_end_and_cache(client, eleven):
         assert out["directed_script"].startswith("[sighs]") and "Опять ты? Ну, садись." in out["directed_script"]
         assert "*" not in out["directed_script"]
         tts = eleven["tts"][0]
-        assert tts["url"].endswith("/text-to-speech/VoiceAAA1111?output_format=mp3_44100_128")
+        assert tts["url"].endswith("/text-to-speech/VoiceAAA1111/stream?output_format=mp3_44100_128")
         assert tts["key"] == "sk_test_key" and tts["body"]["model_id"] == "eleven_v4"
         # Eleven v4: только стабильность и сходство.
         assert tts["body"]["voice_settings"] == {"stability": 0.4, "similarity_boost": 0.9}
@@ -310,6 +310,23 @@ def test_long_speech_runs_in_background_with_progress(client, eleven, monkeypatc
         assert client.get("/api/voice/speak-message/нет-такой").status_code == 404
     finally:
         gate["open"] = True
+        _cleanup(client)
+
+
+def test_lost_start_answer_does_not_order_twice(client, eleven):
+    """Прокси ответил 504 на запуск: браузер находит озвучку по своему номеру, повтор не платит заново."""
+    ch, sid, mid = _setup(client, directing=False)
+    try:
+        body = {"message_id": mid, "job_id": "ab" * 16, "force_regenerate": True}
+        first = client.post("/api/voice/speak-message", json=body).json()
+        assert client.get(f"/api/voice/speak-message/{body['job_id']}").json()["media_id"] == first["media_id"]
+        again = client.post("/api/voice/speak-message", json=body).json()
+        assert again["media_id"] == first["media_id"] and len(eleven["tts"]) == 1
+        # Номер занят озвучкой другого сообщения или это не номер — своя, новая задача.
+        assert speech.get_job(body["job_id"])["message_id"] == mid
+        client.post("/api/voice/speak-message", json={**body, "job_id": "../x"})
+        assert len(eleven["tts"]) == 2 and speech.get_job("../x") is None
+    finally:
         _cleanup(client)
 
 

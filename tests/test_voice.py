@@ -78,7 +78,7 @@ async def test_tts_speak_tool(tc, monkeypatch):  # noqa: F811
     res = await studio.run(tc, "tts_speak", {"text": "[sighs] Опять ты…", "voice": "джеми", "name": "Реплика 1"})
     r = res["result"]
     assert r["ok"], r
-    assert seen["url"].endswith("/text-to-speech/abcDEF123456?output_format=mp3_44100_128")
+    assert seen["url"].endswith("/text-to-speech/abcDEF123456/stream?output_format=mp3_44100_128")
     assert seen["headers"]["xi-api-key"] == "sk_k2" and seen["body"]["text"].startswith("[sighs]")
     assert r["media_id"] in tc.media and res["mime"] == "audio/mpeg" and "sk_" not in str(res)
 

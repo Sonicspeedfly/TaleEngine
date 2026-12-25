@@ -6045,6 +6045,7 @@ async def voice_speak_message(payload: dict = Body(...), user=Depends(current_us
 
     Короткая реплика готова сразу. Длинная — 202 {pending, job_id, progress}:
     озвучка идёт фоном, её состояние — GET /api/voice/speak-message/{job_id}.
+    job_id (32 hex) можно прислать свой: повтор с ним не запускает вторую озвучку.
     """
     try:
         message_id = int(str(payload.get("message_id") or "").strip())
@@ -6061,7 +6062,7 @@ async def voice_speak_message(payload: dict = Body(...), user=Depends(current_us
     custom = payload.get("custom_text")
     custom = str(custom) if isinstance(custom, str) and custom.strip() else None
     job = speech.start_job(_spawn_bg, message_id, user, await get_connection(db), custom_text=custom,
-                           force=bool(payload.get("force_regenerate")))
+                           job_id=str(payload.get("job_id") or ""), force=bool(payload.get("force_regenerate")))
     await asyncio.wait({job["task"]}, timeout=speech.START_WAIT)
     state = speech.job_state(job)
     if state.get("error"):

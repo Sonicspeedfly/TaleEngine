@@ -7384,8 +7384,7 @@ createApp({
         const body = { message_id: String(m.id) };
         if (opts.force) body.force_regenerate = true;
         if (opts.text != null) body.custom_text = opts.text;
-        let res = await this.api("/voice/speak-message", { method: "POST", body: JSON.stringify(body) });
-        if (res.pending) res = await this._speechWait(m.id, res);
+        const res = await this._speechRun(m.id, body);
         const live = this.messages.find((x) => x.id === m.id) || m;
         live.tts = res;
         (this._ttsSeen || (this._ttsSeen = new WeakMap())).set(Vue.toRaw(live.tts), sent);
@@ -7401,19 +7400,29 @@ createApp({
         this.ttsProgress = p;
       }
     },
-    // Длинная реплика озвучивается на сервере фоном: спрашиваем, пока не готово.
-    // Сбой связи (телефон уснул, прокси моргнул) озвучку не прерывает — ждём дальше.
-    async _speechWait(id, st) {
-      let fails = 0;
-      while (st.pending) {
-        if (st.progress) this.ttsProgress = { ...this.ttsProgress, [id]: st.progress };
-        await new Promise((r) => setTimeout(r, 2000));
+    // Длинная реплика озвучивается на сервере фоном: запускаем и спрашиваем, пока
+    // не готово. 504 у прокси или обрыв связи озвучку не прерывают: номер задачи
+    // придумываем сами, поэтому находим её, даже если ответ на запуск потерялся.
+    async _speechRun(id, body) {
+      const url = "/voice/speak-message";
+      body.job_id = Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, "0")).join("");
+      let st = null, starts = 0, fails = 0, start = true;
+      for (;;) {
         try {
-          st = await this.api("/voice/speak-message/" + st.job_id);
+          if (start) {
+            starts++;
+            st = await this.api(url, { method: "POST", body: JSON.stringify(body) });
+          } else st = await this.api(url + "/" + body.job_id);
+          start = false;
           fails = 0;
+          if (!st.pending) break;
+          if (st.progress) this.ttsProgress = { ...this.ttsProgress, [id]: st.progress };
         } catch (e) {
+          if (e.status === 404 && !start && !st && starts < 3) { start = true; continue; }   // запуск не дошёл до сервера
           if ((e.status && e.status < 500) || ++fails > 30) throw e;
+          start = false;
         }
+        await new Promise((r) => setTimeout(r, 2000));
       }
       if (st.error) throw new Error(st.error);
       return st;

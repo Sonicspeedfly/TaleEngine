@@ -450,7 +450,9 @@ async def synth(key: str, voice_id: str, text: str, model: str, cv: dict, *,
         cv = {**char_voice({}), "voice_settings": {**char_voice({})["voice_settings"], **(cv or {})}}
     parts = paragraph_chunks(text, voice.char_limit(model))
     audio: list[bytes] = []
-    url = f"{voice.API}/text-to-speech/{voice_id}?output_format=mp3_44100_128"
+    # /stream отдаёт звук по мере готовности. Обычный адрес молчит, пока не готова
+    # вся часть, и на длинном тексте шлюз на пути успевает ответить 504.
+    url = f"{voice.API}/text-to-speech/{voice_id}/stream?output_format=mp3_44100_128"
     hdrs = {"xi-api-key": key, "accept": "audio/mpeg"}
 
     def saved_note() -> str:
@@ -689,15 +691,21 @@ async def _speak_locked(db, msg, sess, user, connection, custom_text, force) -> 
 
 # ---------------- фоновая озвучка ----------------
 
-def start_job(spawn, message_id: int, user, connection: dict, **opts) -> dict:
+def start_job(spawn, message_id: int, user, connection: dict, *, job_id: str = "", **opts) -> dict:
     """
     Озвучка фоновой задачей: длинная реплика — это минуты, столько ни браузер, ни
     прокси один запрос не держат. spawn(coro) → задача (её гасит остановка сервера).
+    job_id придумывает браузер: ответ на запуск потерялся (504 у прокси) — по нему
+    он найдёт свою озвучку, а повторный запуск вернёт её же, а не закажет вторую.
     """
+    known = _jobs.get(job_id)
+    if known and known["message_id"] == message_id:
+        return known
     now = time.monotonic()
     for jid in [j for j, d in _jobs.items() if d.get("finished") and now - d["finished"] > JOB_TTL]:
         _jobs.pop(jid, None)
-    job = {"id": uuid.uuid4().hex, "message_id": message_id}
+    own = known is None and re.fullmatch(r"[0-9a-f]{32}", job_id)
+    job = {"id": job_id if own else uuid.uuid4().hex, "message_id": message_id}
     job["task"] = spawn(_run_job(job, user, connection, opts))
     _jobs[job["id"]] = job
     return job
