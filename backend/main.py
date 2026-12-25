@@ -154,10 +154,11 @@ from backend.settings_service import (
 _bg_tasks: set = set()
 
 
-def _spawn_bg(coro) -> None:
+def _spawn_bg(coro) -> asyncio.Task:
     task = asyncio.create_task(coro)
     _bg_tasks.add(task)
     task.add_done_callback(_bg_tasks.discard)
+    return task
 
 
 async def _migrate_kb_pdfs() -> None:
@@ -6041,6 +6042,10 @@ async def voice_speak_message(payload: dict = Body(...), user=Depends(current_us
     Озвучить реплику ассистента голосом её персонажа. Кэш: тот же текст тем же
     голосом — готовый файл сразу (ни ElevenLabs, ни LLM). force_regenerate —
     переозвучить; custom_text — свой текст (как есть, без режиссуры).
+
+    Короткая реплика готова сразу. Длинная — 202 {pending, job_id, progress}:
+    озвучка идёт фоном, её состояние — GET /api/voice/speak-message/{job_id}.
+    job_id (32 hex) можно прислать свой: повтор с ним не запускает вторую озвучку.
     """
     try:
         message_id = int(str(payload.get("message_id") or "").strip())
@@ -6056,15 +6061,29 @@ async def voice_speak_message(payload: dict = Body(...), user=Depends(current_us
         raise HTTPException(400, "Озвучиваются реплики персонажа")
     custom = payload.get("custom_text")
     custom = str(custom) if isinstance(custom, str) and custom.strip() else None
-    try:
-        return await speech.speak_message(db, msg, sess, user, await get_connection(db), custom_text=custom,
-                                          force=bool(payload.get("force_regenerate")))
-    except speech.SpeechError as exc:
-        raise HTTPException(400, str(exc))
-    except media_vault.VaultError as exc:
-        raise HTTPException(400, str(exc))
-    except httpx.HTTPError as exc:
-        raise HTTPException(502, f"ElevenLabs недоступен: {exc}")
+    job = speech.start_job(_spawn_bg, message_id, user, await get_connection(db), custom_text=custom,
+                           job_id=str(payload.get("job_id") or ""), force=bool(payload.get("force_regenerate")))
+    await asyncio.wait({job["task"]}, timeout=speech.START_WAIT)
+    state = speech.job_state(job)
+    if state.get("error"):
+        raise HTTPException(job.get("code") or 500, state["error"])
+    return JSONResponse(state, status_code=202) if state.get("pending") else state
+
+
+@app.get("/api/voice/speak-message/{job_id}")
+async def voice_speak_state(job_id: str, user=Depends(current_user), db: AsyncSession = Depends(get_session)):
+    """
+    Фоновая озвучка: готова (тот же ответ, что у POST), {pending, progress} или
+    {error}. Ошибка озвучки — с кодом 200, чтобы браузер не путал её со сбоем связи.
+    """
+    job = speech.get_job(job_id)
+    msg = await db.get(models.Message, job["message_id"]) if job else None
+    sess = await db.get(models.ChatSession, msg.session_id) if msg is not None else None
+    if sess is None:
+        raise HTTPException(404, "Озвучка прервана — запустите её снова, готовые части сохранены")
+    if not await _can_access_session(db, sess, user):
+        raise HTTPException(403, "Нет доступа к этому чату")
+    return speech.job_state(job)
 
 
 @app.post("/api/voice/test")

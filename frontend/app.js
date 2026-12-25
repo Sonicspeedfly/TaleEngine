@@ -542,6 +542,7 @@ createApp({
       ctxStats: null,          // отчёт инспектора: веса блоков, обрезка, память
       liveUsage: null,
       ttsBusy: {},             // 2.39.0: id сообщения → озвучивается
+      ttsProgress: {},         // 2.43.2: id сообщения → {stage, done, total} длинной озвучки
       voiceLangs: [["ru", "русский"], ["auto", "авто"], ["en", "английский"], ["uk", "украинский"], ["de", "немецкий"],
         ["fr", "французский"], ["es", "испанский"], ["it", "итальянский"], ["pl", "польский"], ["ja", "японский"],
         ["zh", "китайский"], ["ko", "корейский"], ["kk", "казахский"], ["be", "белорусский"]],
@@ -7383,7 +7384,7 @@ createApp({
         const body = { message_id: String(m.id) };
         if (opts.force) body.force_regenerate = true;
         if (opts.text != null) body.custom_text = opts.text;
-        const res = await this.api("/voice/speak-message", { method: "POST", body: JSON.stringify(body) });
+        const res = await this._speechRun(m.id, body);
         const live = this.messages.find((x) => x.id === m.id) || m;
         live.tts = res;
         (this._ttsSeen || (this._ttsSeen = new WeakMap())).set(Vue.toRaw(live.tts), sent);
@@ -7394,7 +7395,44 @@ createApp({
         const b = { ...this.ttsBusy };
         delete b[m.id];
         this.ttsBusy = b;
+        const p = { ...this.ttsProgress };
+        delete p[m.id];
+        this.ttsProgress = p;
       }
+    },
+    // Длинная реплика озвучивается на сервере фоном: запускаем и спрашиваем, пока
+    // не готово. 504 у прокси или обрыв связи озвучку не прерывают: номер задачи
+    // придумываем сами, поэтому находим её, даже если ответ на запуск потерялся.
+    async _speechRun(id, body) {
+      const url = "/voice/speak-message";
+      body.job_id = Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, "0")).join("");
+      let st = null, starts = 0, fails = 0, start = true;
+      for (;;) {
+        try {
+          if (start) {
+            starts++;
+            st = await this.api(url, { method: "POST", body: JSON.stringify(body) });
+          } else st = await this.api(url + "/" + body.job_id);
+          start = false;
+          fails = 0;
+          if (!st.pending) break;
+          if (st.progress) this.ttsProgress = { ...this.ttsProgress, [id]: st.progress };
+        } catch (e) {
+          if (e.status === 404 && !start && !st && starts < 3) { start = true; continue; }   // запуск не дошёл до сервера
+          if ((e.status && e.status < 500) || ++fails > 30) throw e;
+          start = false;
+        }
+        await new Promise((r) => setTimeout(r, 2000));
+      }
+      if (st.error) throw new Error(st.error);
+      return st;
+    },
+    ttsProgressText(m) {
+      const p = this.ttsProgress[m.id];
+      if (!p || !(p.total > 1)) return "Озвучиваю голосом персонажа…";
+      if (p.stage === "direct") return "Расставляю интонации: " + p.done + " из " + p.total + "…";
+      if (p.stage === "master") return "Свожу звук…";
+      return "Озвучиваю голосом персонажа: часть " + (p.done + 1) + " из " + p.total + "…";
     },
     ttsFileName(m) {
       const who = m.speaker_name || this.chatCharName || "Озвучка";
@@ -9656,8 +9694,8 @@ createApp({
             <!-- обычный режим: markdown; двойной клик — быстрое редактирование -->
             <div v-else v-html="renderMd(horaeStrip(m.content))" @dblclick="startEdit(m)"></div>
             <!-- Озвучка реплики (2.39.0): пока генерируется — «волна», потом плеер. -->
-            <div v-if="ttsBusy[m.id] && !ttsOf(m)" class="tts-loading" role="status" aria-live="polite">
-              <span class="tts-wave" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></span> Озвучиваю голосом персонажа…
+            <div v-if="ttsBusy[m.id] && (!ttsOf(m) || ttsProgress[m.id])" class="tts-loading" role="status" aria-live="polite">
+              <span class="tts-wave" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></span> {{ ttsProgressText(m) }}
             </div>
             <tts-player v-if="ttsOf(m)" :tts="ttsOf(m)" :src="vaultMediaUrl(ttsOf(m).media_id)" :busy="!!ttsBusy[m.id]"
                         :play="ttsPlay[m.id] || 0" :file-name="ttsFileName(m)"

@@ -16,6 +16,12 @@
   4. mp3 → media/speech/<message_id>-<id>.mp3 + запись Media Vault (kind
      «speech», только локально — в Google не выгружается);
   5. ответ: {audio_url, duration_sec, directed_script, …}.
+
+Длина реплики не ограничена (2.43.2): лимит ElevenLabs — на один запрос, поэтому
+длинный текст уходит частями. Озвучка идёт фоновой задачей (start_job): браузер
+ждёт её короткими запросами, и прокси не рвёт соединение по таймауту. Готовые
+части лежат в media/speech/parts/<message_id> до конца озвучки: сбой на середине
+не теряет оплаченное — повтор продолжает с того же места.
 """
 from __future__ import annotations
 
@@ -25,6 +31,9 @@ import json
 import logging
 import os
 import re
+import shutil
+import time
+import uuid
 
 log = logging.getLogger("taleengine.speech")
 
@@ -32,10 +41,18 @@ log = logging.getLogger("taleengine.speech")
 # и Speaker Boost — только у моделей v2/v2.5; Clone Strength — только у v4.
 DEFAULT_SETTINGS = {"stability": 0.50, "similarity_boost": 0.75, "style": 0.0, "use_speaker_boost": True,
                     "clone_strength": 0.0}
-CHUNK_CHARS = 4000          # старое разбиение (для режиссуры); ElevenLabs — voice.char_limit()
-MAX_TEXT_CHARS = 20000      # больше — не озвучиваем (дорого и долго)
+CHUNK_CHARS = 4000          # кусок по умолчанию для chunks(); ElevenLabs — voice.char_limit()
+DIRECT_CHARS = 3000         # кусок для режиссуры: ответ не упрётся в лимит вывода
+DIRECT_PARALLEL = 4         # запросов режиссёру одновременно (длинная реплика — десятки кусков)
+TTS_RETRIES = 3             # повторы запроса ElevenLabs при временном сбое
+RETRY_DELAY = 2.0           # пауза перед повтором, дальше вдвое длиннее
+START_WAIT = 8.0            # столько ждём готовую озвучку сразу; дольше — браузер спрашивает о ней сам
+JOB_TTL = 900               # итог фоновой озвучки помним 15 минут
+PARTS_TTL = 86400           # недоделанную озвучку храним сутки
 NORMALIZATION = ("auto", "on", "off")
 _locks: dict[int, asyncio.Lock] = {}
+_jobs: dict[str, dict] = {}          # фоновые озвучки: id → {message_id, task, result | error, …}
+_progress: dict[int, dict] = {}      # id сообщения → {stage, done, total}
 
 
 class SpeechError(Exception):
@@ -300,17 +317,30 @@ def director_route(connection: dict) -> tuple[dict, str]:
     return llm_gateway.route_role(connection, "voice_director_model", fast_default=True)
 
 
-async def direct(raw: str, character, cv: dict, connection: dict, model_tts: str) -> str:
+async def direct(raw: str, character, cv: dict, connection: dict, model_tts: str, *, on_progress=None) -> str:
     """
     Расставить аудио-теги быстрой моделью основного аккаунта. Длинную реплику —
-    кусками (ответ не обрежется лимитом вывода). Сбой куска — его чистый текст.
+    кусками по абзацам (ответ не обрежется лимитом вывода), не больше
+    DIRECT_PARALLEL разом. Сбой куска — его чистый текст.
     """
     conn, model = director_route(connection)
     soft = clean_text(apply_actions(raw, cv.get("voice_actions", True)), keep_marks=True)
     if not model:
         return clean_text(apply_actions(raw, cv.get("voice_actions", True)))
-    parts = chunks(soft, 3000)
-    done = await asyncio.gather(*(_direct_one(p, character, cv, conn, model, model_tts) for p in parts))
+    parts = paragraph_chunks(soft, DIRECT_CHARS)
+    gate = asyncio.Semaphore(DIRECT_PARALLEL)
+    ready = 0
+
+    async def one(part: str) -> str:
+        nonlocal ready
+        async with gate:
+            out = await _direct_one(part, character, cv, conn, model, model_tts)
+        ready += 1
+        if on_progress:
+            on_progress("direct", ready, len(parts))
+        return out
+
+    done = await asyncio.gather(*(one(p) for p in parts))
     return "\n\n".join(d for d in done if d)
 
 
@@ -374,11 +404,43 @@ def paragraph_chunks(text: str, limit: int) -> list[str]:
     return out
 
 
-async def synth(key: str, voice_id: str, text: str, model: str, cv: dict) -> bytes:
+async def _post_tts(client, url: str, body: dict, hdrs: dict):
+    """Запрос ElevenLabs с повтором временных сбоев: 429, 5xx, обрыв связи (таймаут ответа — без повтора: он платный)."""
+    import httpx
+
+    for attempt in range(TTS_RETRIES + 1):
+        try:
+            r = await client.post(url, json=body, headers=hdrs)
+            if r.status_code not in (429, 500, 502, 503, 504) or attempt == TTS_RETRIES:
+                return r
+            why = str(r.status_code)
+        except (httpx.NetworkError, httpx.RemoteProtocolError, httpx.ConnectTimeout) as exc:
+            if attempt == TTS_RETRIES:
+                raise
+            why = type(exc).__name__
+        log.info("ElevenLabs: временный сбой (%s), повтор %d из %d", why, attempt + 1, TTS_RETRIES)
+        await asyncio.sleep(RETRY_DELAY * 2 ** attempt)
+
+
+def _tts_error(r, key: str) -> str:
+    text = r.text or ""
+    if "quota_exceeded" in text:
+        try:   # «You have 30 credits remaining, while 9800 credits are required»
+            why = str(json.loads(text)["detail"]["message"])[:300]
+        except (ValueError, KeyError, TypeError):
+            why = ""
+        return f"На ключе ElevenLabs не хватает символов — выберите другой ключ в «Подключении». {why}".strip()
+    return f"ElevenLabs ({r.status_code}): {text[:300].replace(key, '…')}"
+
+
+async def synth(key: str, voice_id: str, text: str, model: str, cv: dict, *,
+                parts_dir: str | None = None, on_progress=None) -> bytes:
     """
     Озвучка: до лимита модели (v4 — 10 000 символов) — одним запросом; длиннее —
     по абзацам с previous_text/next_text (ровный тон и громкость на стыках).
     Итог — один mp3 через мастеринг ffmpeg (voice.master).
+    parts_dir — папка готовых частей: они сохраняются по мере готовности, и
+    повтор после сбоя берёт их оттуда, а не заказывает (и не оплачивает) снова.
     """
     import httpx
 
@@ -388,29 +450,102 @@ async def synth(key: str, voice_id: str, text: str, model: str, cv: dict) -> byt
         cv = {**char_voice({}), "voice_settings": {**char_voice({})["voice_settings"], **(cv or {})}}
     parts = paragraph_chunks(text, voice.char_limit(model))
     audio: list[bytes] = []
+    # /stream отдаёт звук по мере готовности. Обычный адрес молчит, пока не готова
+    # вся часть, и на длинном тексте шлюз на пути успевает ответить 504.
+    url = f"{voice.API}/text-to-speech/{voice_id}/stream?output_format=mp3_44100_128"
+    hdrs = {"xi-api-key": key, "accept": "audio/mpeg"}
+
+    def saved_note() -> str:
+        return (f" Готово частей: {len(audio)} из {len(parts)}, они сохранены — повторите, "
+                "и озвучка продолжится с этого места.") if parts_dir and audio else ""
+
     async with httpx.AsyncClient(timeout=300) as client:
         for i, part in enumerate(parts):
+            if on_progress:
+                on_progress("voice", i, len(parts))
+            path = os.path.join(parts_dir, f"{i:03d}-{text_hash(part)}.mp3") if parts_dir else ""
+            if path and os.path.exists(path):
+                audio.append(await asyncio.to_thread(_read, path))
+                continue
             body = request_body(model, cv, part)
             if len(parts) > 1 and _stitching(model):
                 if i > 0:
                     body["previous_text"] = parts[i - 1][-1000:]
                 if i + 1 < len(parts):
                     body["next_text"] = parts[i + 1][:1000]
-            url = f"{voice.API}/text-to-speech/{voice_id}?output_format=mp3_44100_128"
-            hdrs = {"xi-api-key": key, "accept": "audio/mpeg"}
-            r = await client.post(url, json=body, headers=hdrs)
-            if r.status_code == 400 and ("previous_text" in body or "next_text" in body) \
-                    and re.search(r"previous_text|next_text|stitch", r.text or "", re.I):
-                # Модель не умеет склейку — тот же кусок без соседнего текста.
-                body.pop("previous_text", None)
-                body.pop("next_text", None)
-                r = await client.post(url, json=body, headers=hdrs)
+            try:
+                r = await _post_tts(client, url, body, hdrs)
+                if r.status_code == 400 and ("previous_text" in body or "next_text" in body) \
+                        and re.search(r"previous_text|next_text|stitch", r.text or "", re.I):
+                    # Модель не умеет склейку — тот же кусок без соседнего текста.
+                    body.pop("previous_text", None)
+                    body.pop("next_text", None)
+                    r = await _post_tts(client, url, body, hdrs)
+            except httpx.HTTPError as exc:
+                if not saved_note():
+                    raise
+                raise SpeechError(f"ElevenLabs недоступен: {exc or type(exc).__name__}.{saved_note()}") from exc
             if r.status_code >= 300:
-                detail = r.text[:300].replace(key, "…")
-                raise SpeechError(f"ElevenLabs ({r.status_code}): {detail}")
+                raise SpeechError(_tts_error(r, key) + saved_note())
+            if not r.content:
+                raise SpeechError("ElevenLabs вернул пустой звук." + saved_note())
+            if path:
+                await asyncio.to_thread(_write, path, r.content)
             audio.append(r.content)
+    if on_progress:
+        on_progress("master", len(parts), len(parts))
     # mp3 одного формата склеивается кадрами; мастеринг выравнивает громкость целиком.
     return await voice.master(b"".join(audio))
+
+
+def _read(path: str) -> bytes:
+    with open(path, "rb") as fh:
+        return fh.read()
+
+
+def _write(path: str, data: bytes) -> None:
+    """Запись целиком или никак: оборванная часть не должна сойти за готовую."""
+    with open(path + ".tmp", "wb") as fh:
+        fh.write(data)
+    os.replace(path + ".tmp", path)
+
+
+# ---------------- недоделанная озвучка длинной реплики ----------------
+
+def _parts_dir(message_id: int) -> str:
+    return os.path.join(_speech_dir(), "parts", str(message_id))
+
+
+def _load_script(folder: str, mark: str) -> str | None:
+    """Текст прерванной озвучки — если с тех пор не менялись ни реплика, ни голос, ни настройки."""
+    try:
+        d = json.loads(_read(os.path.join(folder, "script.json")))
+        return d["script"] if d["mark"] == mark else None
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def _save_script(folder: str, mark: str, script: str) -> None:
+    shutil.rmtree(folder, ignore_errors=True)
+    os.makedirs(folder, exist_ok=True)
+    _write(os.path.join(folder, "script.json"),
+           json.dumps({"mark": mark, "script": script}, ensure_ascii=False).encode("utf-8"))
+
+
+def sweep_parts(now_ts: float | None = None) -> int:
+    """Недоделанные озвучки, к которым сутки не возвращались, — с диска (зовёт уборка Media Vault)."""
+    root = os.path.join(_speech_dir(), "parts")
+    removed = 0
+    for name in os.listdir(root) if os.path.isdir(root) else []:
+        folder = os.path.join(root, name)
+        busy = name.isdigit() and int(name) in _locks
+        try:
+            if not busy and (now_ts or time.time()) - os.path.getmtime(folder) > PARTS_TTL:
+                shutil.rmtree(folder, ignore_errors=True)
+                removed += 1
+        except OSError:
+            pass
+    return removed
 
 
 def _speech_dir() -> str:
@@ -451,15 +586,17 @@ def brief(msg) -> dict | None:
 async def speak_message(db, msg, sess, user, connection: dict, *, custom_text: str | None = None,
                         force: bool = False) -> dict:
     """Озвучить сообщение (или отдать готовую озвучку из кэша)."""
-    from backend import drafts, media_vault, models, voice
-
-    lock = _locks.setdefault(msg.id, asyncio.Lock())
+    mid = msg.id   # после отката транзакции атрибуты msg уже не прочитать
+    lock = _locks.setdefault(mid, asyncio.Lock())
     try:
         async with lock:   # двойной клик не платит дважды: второй дождётся первого и возьмёт кэш
-            return await _speak_locked(db, msg, sess, user, connection, custom_text, force)
+            try:
+                return await _speak_locked(db, msg, sess, user, connection, custom_text, force)
+            finally:
+                _progress.pop(mid, None)
     finally:
         if not lock.locked() and not getattr(lock, "_waiters", None):
-            _locks.pop(msg.id, None)
+            _locks.pop(mid, None)
 
 
 async def _speak_locked(db, msg, sess, user, connection, custom_text, force) -> dict:
@@ -475,8 +612,6 @@ async def _speak_locked(db, msg, sess, user, connection, custom_text, force) -> 
     base_hash = text_hash(clean_text(msg.content or ""))
     if not source:
         raise SpeechError("Озвучивать нечего: в сообщении нет текста.")
-    if len(source) > MAX_TEXT_CHARS:
-        raise SpeechError(f"Слишком длинное сообщение для озвучки (больше {MAX_TEXT_CHARS} символов).")
     h = text_hash(source)
     old = msg.tts if isinstance(msg.tts, dict) else {}
     cfg_now = await voice.load(db)
@@ -496,16 +631,30 @@ async def _speak_locked(db, msg, sess, user, connection, custom_text, force) -> 
     if not key:
         raise SpeechError("Нет ключа ElevenLabs — добавьте его во вкладке «Подключение».")
     model = cfg.get("model") or voice.DEFAULT_MODEL
-    if custom_text is not None:
-        script = source                                   # свой текст — как есть, без режиссуры
-    elif cv["directing_enabled"] and voice.tags_ok(model):
-        script = await direct(raw, character, cv, connection, model)
-    else:
-        script = clean_text(apply_actions(raw, cv["voice_actions"])) or source
-    if not voice.tags_ok(model):
-        script = re.sub(r"\[[a-zA-Z][^\]]{0,60}\]\s*", "", script).strip() or source
-    script = normalize_for_tts(script, cv["language_code"])
-    audio = await synth(key, cv["voice_id"], script, model, cv)
+    await db.commit()   # дальше — минуты сети: соединение с базой не держим
+
+    def progress(stage: str, done: int, total: int) -> None:
+        _progress[msg.id] = {"stage": stage, "done": done, "total": total}
+
+    folder = _parts_dir(msg.id)
+    mark = text_hash(json.dumps([h, sig, cv["voice_id"], custom_text is not None]))
+    script = _load_script(folder, mark)
+    if script is None:
+        if custom_text is not None:
+            script = source                                   # свой текст — как есть, без режиссуры
+        elif cv["directing_enabled"] and voice.tags_ok(model):
+            script = await direct(raw, character, cv, connection, model, on_progress=progress)
+        else:
+            script = clean_text(apply_actions(raw, cv["voice_actions"])) or source
+        if not voice.tags_ok(model):
+            script = re.sub(r"\[[a-zA-Z][^\]]{0,60}\]\s*", "", script).strip() or source
+        script = normalize_for_tts(script, cv["language_code"])
+        if len(script) > voice.char_limit(model):   # из нескольких частей — чтобы было что продолжить после сбоя
+            await asyncio.to_thread(_save_script, folder, mark, script)
+        else:
+            folder = None
+    audio = await synth(key, cv["voice_id"], script, model, cv,
+                        parts_dir=folder, on_progress=progress)
     if not audio:
         raise SpeechError("ElevenLabs вернул пустой звук.")
 
@@ -534,9 +683,69 @@ async def _speak_locked(db, msg, sess, user, connection, custom_text, force) -> 
         except Exception:  # noqa: BLE001
             pass
         raise
+    await asyncio.to_thread(shutil.rmtree, _parts_dir(msg.id), True)
     if old_mid and old_mid != mid:
         await _drop_item(db, old_mid)
     return {**brief_from(msg.tts), "cached": False}
+
+
+# ---------------- фоновая озвучка ----------------
+
+def start_job(spawn, message_id: int, user, connection: dict, *, job_id: str = "", **opts) -> dict:
+    """
+    Озвучка фоновой задачей: длинная реплика — это минуты, столько ни браузер, ни
+    прокси один запрос не держат. spawn(coro) → задача (её гасит остановка сервера).
+    job_id придумывает браузер: ответ на запуск потерялся (504 у прокси) — по нему
+    он найдёт свою озвучку, а повторный запуск вернёт её же, а не закажет вторую.
+    """
+    known = _jobs.get(job_id)
+    if known and known["message_id"] == message_id:
+        return known
+    now = time.monotonic()
+    for jid in [j for j, d in _jobs.items() if d.get("finished") and now - d["finished"] > JOB_TTL]:
+        _jobs.pop(jid, None)
+    own = known is None and re.fullmatch(r"[0-9a-f]{32}", job_id)
+    job = {"id": job_id if own else uuid.uuid4().hex, "message_id": message_id}
+    job["task"] = spawn(_run_job(job, user, connection, opts))
+    _jobs[job["id"]] = job
+    return job
+
+
+async def _run_job(job: dict, user, connection: dict, opts: dict) -> None:
+    import httpx
+
+    from backend import media_vault, models
+    from backend.database import AsyncSessionLocal
+
+    try:
+        async with AsyncSessionLocal() as db:   # сессия запроса закроется раньше, чем кончится озвучка
+            msg = await db.get(models.Message, job["message_id"])
+            sess = await db.get(models.ChatSession, msg.session_id) if msg is not None else None
+            if sess is None:
+                raise SpeechError("Сообщение удалено — озвучивать нечего.")
+            job["result"] = await speak_message(db, msg, sess, user, connection, **opts)
+    except (SpeechError, media_vault.VaultError) as exc:
+        job.update(error=str(exc), code=400)
+    except httpx.HTTPError as exc:
+        job.update(error=f"ElevenLabs недоступен: {exc or type(exc).__name__}", code=502)
+    except Exception:  # noqa: BLE001 — причина в журнале, человеку — коротко
+        log.exception("Озвучка сообщения %s не удалась", job["message_id"])
+        job.update(error="Внутренняя ошибка — подробности в журнале сервера.", code=500)
+    finally:
+        job["finished"] = time.monotonic()
+
+
+def get_job(job_id: str) -> dict | None:
+    return _jobs.get(job_id)
+
+
+def job_state(job: dict) -> dict:
+    """Для браузера: готовая озвучка, {error} или {pending, job_id, progress}."""
+    if "result" in job:
+        return job["result"]
+    if job.get("finished"):
+        return {"error": job.get("error") or "Озвучка прервана."}
+    return {"pending": True, "job_id": job["id"], "progress": _progress.get(job["message_id"])}
 
 
 def brief_from(t: dict) -> dict:

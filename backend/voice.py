@@ -181,7 +181,8 @@ async def master(mp3: bytes) -> bytes:
         "-c:a", "libmp3lame", "-b:a", "128k", "-f", "mp3", "pipe:1",
         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
     try:
-        out, err = await asyncio.wait_for(proc.communicate(mp3), 120)
+        # 128 кбит/с — 16 КБ на секунду звука: часовой озвучке двух минут мало.
+        out, err = await asyncio.wait_for(proc.communicate(mp3), max(120, len(mp3) / 16000 / 5))
     except asyncio.TimeoutError:
         proc.kill()
         log.info("Громкость озвучки: ffmpeg не уложился — отдаю исходный звук")
@@ -228,7 +229,7 @@ async def speak(tc, args: dict, cfg: dict) -> dict:
     voice_id = voice["voice_id"] if voice else want
     if not re.fullmatch(r"[A-Za-z0-9]{8,64}", voice_id or ""):
         raise media_vault.VaultError(f"Нет голоса «{want}» — выбери из списка или передай voice_id")
-    text = str(args.get("text") or "").strip()[:20000]
+    text = str(args.get("text") or "").strip()
     if not text:
         raise media_vault.VaultError("Пустой текст")
     from backend import speech
