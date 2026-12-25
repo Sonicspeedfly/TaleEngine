@@ -542,6 +542,7 @@ createApp({
       ctxStats: null,          // отчёт инспектора: веса блоков, обрезка, память
       liveUsage: null,
       ttsBusy: {},             // 2.39.0: id сообщения → озвучивается
+      ttsProgress: {},         // 2.43.2: id сообщения → {stage, done, total} длинной озвучки
       voiceLangs: [["ru", "русский"], ["auto", "авто"], ["en", "английский"], ["uk", "украинский"], ["de", "немецкий"],
         ["fr", "французский"], ["es", "испанский"], ["it", "итальянский"], ["pl", "польский"], ["ja", "японский"],
         ["zh", "китайский"], ["ko", "корейский"], ["kk", "казахский"], ["be", "белорусский"]],
@@ -7383,7 +7384,8 @@ createApp({
         const body = { message_id: String(m.id) };
         if (opts.force) body.force_regenerate = true;
         if (opts.text != null) body.custom_text = opts.text;
-        const res = await this.api("/voice/speak-message", { method: "POST", body: JSON.stringify(body) });
+        let res = await this.api("/voice/speak-message", { method: "POST", body: JSON.stringify(body) });
+        if (res.pending) res = await this._speechWait(m.id, res);
         const live = this.messages.find((x) => x.id === m.id) || m;
         live.tts = res;
         (this._ttsSeen || (this._ttsSeen = new WeakMap())).set(Vue.toRaw(live.tts), sent);
@@ -7394,7 +7396,34 @@ createApp({
         const b = { ...this.ttsBusy };
         delete b[m.id];
         this.ttsBusy = b;
+        const p = { ...this.ttsProgress };
+        delete p[m.id];
+        this.ttsProgress = p;
       }
+    },
+    // Длинная реплика озвучивается на сервере фоном: спрашиваем, пока не готово.
+    // Сбой связи (телефон уснул, прокси моргнул) озвучку не прерывает — ждём дальше.
+    async _speechWait(id, st) {
+      let fails = 0;
+      while (st.pending) {
+        if (st.progress) this.ttsProgress = { ...this.ttsProgress, [id]: st.progress };
+        await new Promise((r) => setTimeout(r, 2000));
+        try {
+          st = await this.api("/voice/speak-message/" + st.job_id);
+          fails = 0;
+        } catch (e) {
+          if ((e.status && e.status < 500) || ++fails > 30) throw e;
+        }
+      }
+      if (st.error) throw new Error(st.error);
+      return st;
+    },
+    ttsProgressText(m) {
+      const p = this.ttsProgress[m.id];
+      if (!p || !(p.total > 1)) return "Озвучиваю голосом персонажа…";
+      if (p.stage === "direct") return "Расставляю интонации: " + p.done + " из " + p.total + "…";
+      if (p.stage === "master") return "Свожу звук…";
+      return "Озвучиваю голосом персонажа: часть " + (p.done + 1) + " из " + p.total + "…";
     },
     ttsFileName(m) {
       const who = m.speaker_name || this.chatCharName || "Озвучка";
@@ -9656,8 +9685,8 @@ createApp({
             <!-- обычный режим: markdown; двойной клик — быстрое редактирование -->
             <div v-else v-html="renderMd(horaeStrip(m.content))" @dblclick="startEdit(m)"></div>
             <!-- Озвучка реплики (2.39.0): пока генерируется — «волна», потом плеер. -->
-            <div v-if="ttsBusy[m.id] && !ttsOf(m)" class="tts-loading" role="status" aria-live="polite">
-              <span class="tts-wave" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></span> Озвучиваю голосом персонажа…
+            <div v-if="ttsBusy[m.id] && (!ttsOf(m) || ttsProgress[m.id])" class="tts-loading" role="status" aria-live="polite">
+              <span class="tts-wave" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></span> {{ ttsProgressText(m) }}
             </div>
             <tts-player v-if="ttsOf(m)" :tts="ttsOf(m)" :src="vaultMediaUrl(ttsOf(m).media_id)" :busy="!!ttsBusy[m.id]"
                         :play="ttsPlay[m.id] || 0" :file-name="ttsFileName(m)"

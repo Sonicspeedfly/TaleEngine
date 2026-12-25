@@ -745,9 +745,10 @@ async def sweep(now_ts: float | None = None) -> int:
 
     from sqlalchemy import String, cast, select
 
-    from backend import models
+    from backend import models, speech
     from backend.database import AsyncSessionLocal
 
+    await asyncio.to_thread(speech.sweep_parts, now_ts)
     now_dt = datetime.utcfromtimestamp(now_ts) if now_ts else datetime.utcnow()
     removed = 0
     doomed: list[tuple[str, str, list]] = []
